@@ -230,6 +230,7 @@ class ExperimentConfig(ConfigRegister):
         self.register("session", "ses", str, "Session identifier", "experiment")
         self.register("task", "task", str, "Task identifier", "experiment")
         self.register("start_on_trigger", False, bool, "Whether to start acquisition on trigger", "hardware")
+        self.register("build_nwb", False, bool, "Build the session NWB in the background after each run", "experiment")
         self.register("duration", 60, int, "Sequence duration in seconds", "experiment")
         self.register("trial_duration", None, int, "Trial duration in seconds", "experiment")
         self.register("led_pattern", ["4", "4"], list, "Arduino LED sequence pattern", "hardware")

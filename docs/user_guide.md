@@ -205,6 +205,10 @@ no NWB mapping, or a frame-TTL count that disagrees with the frame count.
 Smaller problems (clock drift, a weak time zero, missing species) still build,
 and are written into the file under `scratch/advisories`.
 
+Set `"build_nwb": true` in the `Configuration` block of `experiment.json` to
+build each session's NWB in the background once the run has saved; the
+builder's output lands in `nwb_build.log` beside the manifest.
+
 `mesofield rig timing-check <experiment.json>` records a short session on the
 rig, builds it, holds it to `mesofield/data/timing_bounds.yaml`, and appends the
 measured values to `rig/timing_baseline.csv`. Run it before releases and after

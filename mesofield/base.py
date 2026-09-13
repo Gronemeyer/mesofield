@@ -26,6 +26,7 @@ import inspect
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import uuid
@@ -60,6 +61,27 @@ from mesofield.utils.atomic import atomic_write_text
 
 def _exit_on_signal(signum, frame):
     raise SystemExit(128 + signum)
+
+
+def spawn_nwb_build(manifest_path: Path) -> subprocess.Popen:
+    """Build a session's NWB file in a detached process; its output goes to ``nwb_build.log``.
+
+    Runs ``sys.executable -m mesofield`` so the child uses this interpreter even when
+    the environment's scripts are not on ``PATH``.
+    """
+    session_root = Path(manifest_path).parent
+    detached = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+    with open(session_root / "nwb_build.log", "ab") as log:
+        return subprocess.Popen(
+            [sys.executable, "-m", "mesofield", "nwb", "build", str(manifest_path)],
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            cwd=session_root,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            creationflags=detached,
+            start_new_session=sys.platform != "win32",
+        )
 
 
 def processor(*, camera: str, plot: bool = False, **plot_kwargs: Any):
@@ -246,8 +268,9 @@ class Procedure:
 
         self.start_time: Optional[datetime] = None
         self.stopped_time: Optional[datetime] = None
-        # The AcquisitionManifest written by the latest run.
+        # The AcquisitionManifest written by the latest run, and its background NWB build.
         self.manifest_path: Optional[Path] = None
+        self.nwb_build: Optional[subprocess.Popen] = None
 
         self.logger = get_logger(f"PROCEDURE.{self.protocol}")
         self.logger.info(f"Initialized procedure: {self.protocol}")
@@ -742,6 +765,10 @@ class Procedure:
                 self._write_acquisition_manifest()
             self.on_finished()
             self.events.procedure_finished.emit()
+            # Raws and manifest are on disk; building the NWB takes long enough that it
+            # must never hold up teardown.
+            if not self.playback and self.config.get("build_nwb") and self.manifest_path:
+                self.nwb_build = spawn_nwb_build(self.manifest_path)
         except Exception as e:
             self.logger.error(f"Error during cleanup: {e}")
             self.events.procedure_error.emit(str(e))
