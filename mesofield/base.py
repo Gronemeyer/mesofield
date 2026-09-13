@@ -53,6 +53,9 @@ except Exception:  # pragma: no cover
     _MESOFIELD_VERSION = "0.0.0+unknown"
 from mesofield.hardware import HardwareManager
 from mesofield.utils._logger import get_logger, hyperlink
+from mesofield import clock
+from mesofield.data import contract
+from mesofield.utils.atomic import atomic_write_text
 
 
 def _exit_on_signal(signum, frame):
@@ -243,6 +246,8 @@ class Procedure:
 
         self.start_time: Optional[datetime] = None
         self.stopped_time: Optional[datetime] = None
+        # The AcquisitionManifest written by the latest run.
+        self.manifest_path: Optional[Path] = None
 
         self.logger = get_logger(f"PROCEDURE.{self.protocol}")
         self.logger.info(f"Initialized procedure: {self.protocol}")
@@ -262,7 +267,7 @@ class Procedure:
 
     @property
     def paths(self):
-        return self.data.base.read('datapaths')
+        return self.data.save.paths
 
     @property
     def hardware(self) -> HardwareManager:
@@ -569,7 +574,9 @@ class Procedure:
         self._cleanup_started = False
         self._finished_event.clear()
 
-        # 1. DataManager / queue logger setup
+        # 1. Fresh clock anchor and shared path stamp, then DataManager / queue logger
+        clock.reanchor()
+        self.config.begin_session()
         self.data.setup(self.config)
         if not self.data.devices:
             self.data.register_devices(self.config.hardware.devices.values())
@@ -764,6 +771,42 @@ class Procedure:
     # ------------------------------------------------------------------
     # Acquisition manifest (mesokit-schema contract)
 
+    def _time_basis(self, device: Any) -> TimeBasis:
+        """TimeBasis for a producer's recorded timestamps.
+
+        Host streams are Unix seconds. Micro-Manager's ``TimeReceivedByCore`` is
+        naive local time: read as UTC, adding ``known_offset_s`` gives Unix seconds.
+        """
+        source = getattr(device, "clock_source", "wall_unix_s")
+        if source == "micromanager_core":
+            return TimeBasis(clock_source=source, known_offset_s=-clock.anchor()["utc_offset_s"])
+        return TimeBasis(clock_source=source, epoch_unix_s=0.0 if source == "wall_unix_s" else None)
+
+    def _timing_extra(self, relativise) -> Dict[str, Any]:
+        """The ``extra["mesofield"]`` block described in :mod:`mesofield.data.contract`."""
+        paths = self.data.save.paths
+        session_files = {
+            "configuration": paths.configuration,
+            "timestamps": paths.timestamps,
+            "dataqueue": paths.queue,
+            "notes": paths.notes,
+        }
+        return {
+            "raw_format": contract.RAW_FORMAT,
+            "clock_anchor": clock.anchor(),
+            "primary_device": self.hardware.primary.device_id,
+            "streams": {
+                device_id: device.timing_metadata()
+                for device_id, device in self.config.hardware.devices.items()
+                if hasattr(device, "timing_metadata")
+            },
+            "session_files": {
+                name: relativise(path)
+                for name, path in session_files.items()
+                if os.path.exists(path)
+            },
+        }
+
     def manifest_extra(self) -> Dict[str, Any]:
         """Override to inject extra session-level metadata into the
         AcquisitionManifest's ``extra`` block. Default: empty."""
@@ -786,21 +829,19 @@ class Procedure:
         def _relativise(p: Any) -> Optional[str]:
             """Session-root-relative POSIX path, as the schema requires.
 
-            Always POSIX-separated: the manifest is a cross-platform contract,
-            and consumers split on `/`. A path outside the session root cannot
-            be expressed as a relative one, and emitting the absolute path
-            instead would be silently misread as relative downstream -- so it
-            raises rather than writing a value no consumer can resolve.
+            A path outside the session root is kept absolute with a warning;
+            raising here, mid-teardown, would lose the whole manifest.
             """
             if not p:
                 return None
             try:
                 return Path(p).resolve().relative_to(session_root.resolve()).as_posix()
-            except ValueError as exc:
-                raise ValueError(
-                    f"Device output {p!r} is outside the session root {session_root}; "
-                    "cannot record it in the acquisition manifest."
-                ) from exc
+            except ValueError:
+                self.logger.warning(
+                    f"Output {p!r} is outside the session root {session_root}; "
+                    "recording its absolute path in the manifest."
+                )
+                return Path(p).resolve().as_posix()
 
         def _coerce_sidecars(raw) -> list[SidecarEntry]:
             out: list[SidecarEntry] = []
@@ -841,9 +882,7 @@ class Procedure:
                     output_path=_relativise(output_path),
                     metadata_path=_relativise(getattr(device, "metadata_path", None)),
                     sampling_rate_hz=getattr(device, "sampling_rate", None) or None,
-                    time_basis=TimeBasis(
-                        clock_source=getattr(device, "clock_source", "wall_unix_s"),
-                    ),
+                    time_basis=self._time_basis(device),
                     calibration=dict(getattr(device, "calibration", {}) or {}),
                     sidecars=_coerce_sidecars(sidecar_list),
                     dataqueue_schema=_coerce_dataqueue_schema(dq_schema_raw),
@@ -863,13 +902,14 @@ class Procedure:
                 protocol=self.protocol,
             ),
             producers=producers,
-            extra=self.manifest_extra(),
+            extra={contract.EXTRA_KEY: self._timing_extra(_relativise), **self.manifest_extra()},
         )
         out = session_root / "manifest.json"
         if out.exists():
             stamp = (self.stopped_time or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
             out = session_root / f"{stamp}_manifest.json"
-        manifest.write(out)
+        atomic_write_text(out, manifest.to_json())
+        self.manifest_path = out
         self.logger.info(f"Wrote AcquisitionManifest {hyperlink(out, 'AcquisitionManifest')}")
 
     # ------------------------------------------------------------------

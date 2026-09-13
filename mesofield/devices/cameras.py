@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import suppress
 from typing import Optional, Callable, Any, ClassVar, Dict
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +41,8 @@ class MMCamera(BaseCamera, DataProducer, HardwareDevice):
     """
 
     sampling_rate: float = 30.0  # Default sampling rate in Hz
+    # TimeReceivedByCore: naive local wall time at which MMCore received the image.
+    clock_source: ClassVar[str] = "micromanager_core"
     file_type: ClassVar[str] = "ome.tiff"
     bids_type: ClassVar[Optional[str]] = "func"
     writer: OMEWriter | CV2Writer
@@ -442,6 +445,8 @@ class OpenCVCamera(BaseCamera, QThread):
     file_type: ClassVar[str] = "mp4"
     bids_type: ClassVar[Optional[str]] = "beh"
     data_type: ClassVar[str] = "video"
+    # Frame device_ts is time.perf_counter() at cap.read() return.
+    clock_source: ClassVar[str] = "monotonic_s"
 
     def __init__(self, cfg: Dict[str, Any]):
         QThread.__init__(self)

@@ -1,0 +1,152 @@
+{
+  "schema_version": "0.4.0",
+  "mesofield_version": "0.5.0b1.dev13",
+  "acquisition_complete": true,
+  "started_at": "2026-09-13T21:43:40.130479Z",
+  "ended_at": "2026-09-13T21:43:50.255122Z",
+  "session": {
+    "subject": "GOLD",
+    "session": "01",
+    "task": "timing",
+    "experimenter": "golden",
+    "protocol": "TIMING_GOLDEN"
+  },
+  "producers": [
+    {
+      "device_id": "camera",
+      "device_type": "camera",
+      "data_type": "frames",
+      "bids_type": "func",
+      "file_type": "ome.tiff",
+      "output_path": "func/20260913_174340_sub-GOLD_ses-01_task-timing_meso.ome.tiff",
+      "metadata_path": "func/20260913_174340_sub-GOLD_ses-01_task-timing_meso.ome.tiff_frame_metadata.json",
+      "sampling_rate_hz": 50.0,
+      "time_basis": {
+        "clock_source": "wall_unix_s",
+        "units": "seconds",
+        "epoch_unix_s": 0.0,
+        "known_offset_s": 0.0,
+        "description": null
+      },
+      "calibration": {
+        "name": "camera",
+        "sampling_rate_hz": 50.0,
+        "viewer": "static",
+        "frame_ttl": {
+          "counter": "ttl",
+          "pulses_per_frame": 2
+        },
+        "width": 16,
+        "height": 12,
+        "frame_interval_ms": 20
+      },
+      "sidecars": [],
+      "dataqueue_schema": null
+    },
+    {
+      "device_id": "ttl",
+      "device_type": "nidaq",
+      "data_type": "ttl_edges",
+      "bids_type": "beh",
+      "file_type": "csv",
+      "output_path": "beh/20260913_174340_sub-GOLD_ses-01_task-timing_nidaq.csv",
+      "metadata_path": null,
+      "sampling_rate_hz": null,
+      "time_basis": {
+        "clock_source": "wall_unix_s",
+        "units": "seconds",
+        "epoch_unix_s": 0.0,
+        "known_offset_s": 0.0,
+        "description": null
+      },
+      "calibration": {
+        "camera": "camera",
+        "pulses_per_frame": 2,
+        "poll_interval": 0.01,
+        "development_mode": true
+      },
+      "sidecars": [],
+      "dataqueue_schema": {
+        "device_id": "nidaq",
+        "payload_format": "dict",
+        "payload_fields": {
+          "poll_seq": "int",
+          "t_read_pre": "float",
+          "t_read_post": "float",
+          "count": "int"
+        },
+        "description": "One row per counter poll; count is the cumulative rising-edge count since arm."
+      }
+    },
+    {
+      "device_id": "treadmill",
+      "device_type": "encoder",
+      "data_type": "treadmill",
+      "bids_type": "beh",
+      "file_type": "csv",
+      "output_path": "beh/20260913_174340_sub-GOLD_ses-01_task-timing_treadmill.csv",
+      "metadata_path": null,
+      "sampling_rate_hz": null,
+      "time_basis": {
+        "clock_source": "wall_unix_s",
+        "units": "seconds",
+        "epoch_unix_s": 0.0,
+        "known_offset_s": 0.0,
+        "description": null
+      },
+      "calibration": {
+        "sample_interval_ms": 20
+      },
+      "sidecars": [],
+      "dataqueue_schema": {
+        "device_id": "treadmill",
+        "payload_format": "dict",
+        "payload_fields": {
+          "distance": "float",
+          "speed": "float",
+          "device_us": "int"
+        },
+        "description": "Mock dict payload; device_us is the master clock anchor."
+      }
+    }
+  ],
+  "notes": null,
+  "extra": {
+    "mesofield": {
+      "raw_format": 1,
+      "clock_anchor": {
+        "unix_s": 1789335820.128705,
+        "perf_counter_s": 217269.1573254,
+        "uncertainty_s": 7.152557373046875e-7,
+        "utc_offset_s": -14400.0
+      },
+      "primary_device": "camera",
+      "streams": {
+        "camera": {
+          "timestamp_kind": "receipt",
+          "clock": "wall_unix_s"
+        },
+        "ttl": {
+          "timestamp_kind": "exposure",
+          "clock": "wall_unix_s",
+          "poll_interval_s": 0.01,
+          "trigger_command_unix_s": 1789335820.1309235
+        },
+        "treadmill": {
+          "timestamp_kind": "receipt",
+          "clock": "wall_unix_s",
+          "device_clock": {
+            "column": "device_us",
+            "units": "us",
+            "timestamp_kind": "exposure"
+          }
+        }
+      },
+      "session_files": {
+        "configuration": "20260913_174340_sub-GOLD_ses-01_task-timing_configuration.csv",
+        "timestamps": "20260913_174340_sub-GOLD_ses-01_task-timing_timestamps.csv",
+        "dataqueue": "beh/20260913_174340_sub-GOLD_ses-01_task-timing_dataqueue.csv"
+      }
+    }
+  }
+}

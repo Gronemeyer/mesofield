@@ -39,6 +39,7 @@ import os
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, Optional, Type
 
+from mesofield.clock import TimestampKind
 from mesofield.signals import DeviceSignals
 from mesofield.utils._logger import get_logger
 
@@ -61,6 +62,10 @@ class BaseCamera:
     file_type: ClassVar[str] = "ome.tiff"
     bids_type: ClassVar[Optional[str]] = "func"
     data_type: ClassVar[str] = "frames"
+    # Cameras start first so they are ready before any trigger fires.
+    start_order: ClassVar[int] = 0
+    clock_source: ClassVar[str] = "wall_unix_s"
+    timestamp_kind: ClassVar[TimestampKind] = TimestampKind.RECEIPT
 
     # --- initialisation helper ------------------------------------------
     def _init_camera_surface(self, cfg: Dict[str, Any], *, backend: str) -> None:
@@ -197,16 +202,19 @@ class BaseCamera:
         raise ValueError(f"Unknown writer class name {name!r}")
 
     def set_writer(self, make_path: Callable[[str, str, str, bool], str]) -> None:
-        """Generate the camera's output path and construct the writer.
+        """Construct the writer for the camera's output path.
 
-        Resolves ``self.output_path`` via ``make_path``, then instantiates
+        Writes to the ``output_path`` assigned by ``DataManager.setup`` (or one
+        from ``make_path`` when none was assigned), then instantiates
         the writer that :meth:`_make_writer` picks for ``self.file_type``
         and copies the writer's sidecar filename onto ``self.metadata_path``
         for the AcquisitionManifest. Subclasses override only when they
         need additional plumbing on top (e.g. OpenCVCamera resetting its
         capture-loop timing).
         """
-        self.output_path = make_path(self.name, self.file_type, self.bids_type, True)
+        if not self.output_path:
+            self.output_path = make_path(self.name, self.file_type, self.bids_type, True)
+        os.makedirs(os.path.dirname(self.output_path), exist_ok=True)
         self.writer = self._make_writer(self.output_path)
         if hasattr(self.writer, "_frame_metadata_filename"):
             self.metadata_path = self.writer._frame_metadata_filename
@@ -309,11 +317,18 @@ class BaseCamera:
             "name": self.name,
             "sampling_rate_hz": self.sampling_rate,
             "viewer": self.viewer,
+            # {"counter": <device_id>, "pulses_per_frame": N} when this camera's
+            # exposure TTL is wired to an edge counter.
+            "frame_ttl": self.cfg.get("frame_ttl"),
         }
 
     def sidecars(self) -> list:
         """Extra sidecars beyond ``metadata_path``. Cameras typically have none."""
         return []
+
+    def timing_metadata(self) -> Dict[str, Any]:
+        """What this camera's frame timestamps mark and which clock read them."""
+        return {"timestamp_kind": self.timestamp_kind.value, "clock": self.clock_source}
 
     def _release(self) -> None:
         """Backend-specific teardown hook (default no-op).

@@ -35,6 +35,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, Optional, Tuple
 
+from mesofield import clock
+from mesofield.clock import TimestampKind
 from mesofield.signals import DeviceSignals
 from mesofield.utils._logger import get_logger
 
@@ -69,6 +71,8 @@ class BaseDevice:
 
     device_type: ClassVar[str] = "device"
     device_id: str = "device"
+    # HardwareManager.start_all starts devices in ascending order.
+    start_order: ClassVar[int] = 50
 
     def __init__(self, cfg: Optional[Dict[str, Any]] = None, **kwargs: Any) -> None:
         self.cfg: Dict[str, Any] = dict(cfg or {})
@@ -191,8 +195,10 @@ class BaseDataProducer(BaseDevice):
     sampling_rate: float = 0.0
     data_type: ClassVar[str] = "samples"
     # Declared clock source for the AcquisitionManifest's TimeBasis. Matches
-    # what `record()` stamps (`time.time()`). Camera subclasses override.
+    # what `record()` stamps (`clock.unix_now()`). Camera subclasses override.
     clock_source: ClassVar[str] = "wall_unix_s"
+    # The instant record() timestamps mark (see mesofield.clock.TimestampKind).
+    timestamp_kind: ClassVar[TimestampKind] = TimestampKind.RECEIPT
     # Typed contract for what this producer pushes onto the session-wide
     # dataqueue (see mesokit_schema.DataqueuePayloadSchema). Set on a
     # subclass when the parser needs to locate this producer's rows in
@@ -218,7 +224,7 @@ class BaseDataProducer(BaseDevice):
         Returns the timestamp used.
         """
         if ts is None:
-            ts = time.time()
+            ts = clock.unix_now()
         with self._buffer_lock:
             self._buffer.append((ts, payload))
         try:
@@ -230,6 +236,10 @@ class BaseDataProducer(BaseDevice):
     def clear_buffer(self) -> None:
         with self._buffer_lock:
             self._buffer.clear()
+
+    def timing_metadata(self) -> Dict[str, Any]:
+        """What this stream's timestamps mark and which clock read them."""
+        return {"timestamp_kind": self.timestamp_kind.value, "clock": self.clock_source}
 
     # -- dataqueue routing ----------------------------------------------
     def queue_payload(self, payload: Any) -> Optional[Any]:
@@ -255,14 +265,14 @@ class BaseDataProducer(BaseDevice):
 
     # -- lifecycle overrides --------------------------------------------
     def arm(self, config: "ExperimentConfig") -> None:
-        """Default ``arm``: clear buffer and resolve ``output_path``.
+        """Default ``arm``: clear buffer and resolve ``output_path`` if unassigned.
 
         ``config`` is expected to expose ``make_path(name, ext, bids)``
         (see :class:`mesofield.config.ExperimentConfig`).
         """
         self.clear_buffer()
         make_path = getattr(config, "make_path", None)
-        if make_path is not None:
+        if make_path is not None and not self.output_path:
             try:
                 self.output_path = make_path(
                     self.device_id, self.file_type, self.bids_type
@@ -349,6 +359,7 @@ class BaseSerialDevice(BaseDataProducer):
 
     default_baudrate: ClassVar[int] = 115_200
     default_timeout: ClassVar[float] = 0.1
+    start_order: ClassVar[int] = 10
     poll_interval: float = 0.0
     join_timeout: float = 2.0
     # See _flush_stale_input; set flush_on_start False to keep the backlog.

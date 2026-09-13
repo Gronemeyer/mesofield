@@ -29,6 +29,20 @@ def test_frame_times_extrapolate_past_last_sample():
     np.testing.assert_allclose(frames, [0.01, 0.03, 0.05])
 
 
+def test_edge_times_from_polls_spread_edges_across_the_poll_interval():
+    counts = np.array([0, 0, 2, 2, 3])
+    times = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+    np.testing.assert_allclose(C.edge_times_from_polls(counts, times, [1, 2, 3]), [1.5, 2.0, 4.0])
+    # Past the last reading, edges continue at the mean edge period (2 s here).
+    np.testing.assert_allclose(C.edge_times_from_polls(counts, times, [4]), [6.0])
+
+
+def test_edge_times_from_per_edge_rows_are_the_rows_themselves():
+    counts = np.arange(1, 11)
+    times = 0.01 * counts + 0.003
+    np.testing.assert_allclose(C.edge_times_from_polls(counts, times, counts), times)
+
+
 def test_partition_parameters():
     subject, session, other = C.partition_parameters(
         {"subject": "JG01", "session": "14", "sex": "M", "DOB": "4/22/26",

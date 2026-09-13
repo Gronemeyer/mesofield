@@ -76,17 +76,17 @@ def test_queue_logger_fans_declared_dict_payloads_to_columns(tmp_path):
 
     table = _read(out)
     assert table[0] == [
-        "queue_elapsed", "packet_ts", "device_ts", "device_id",
+        "push_unix_s", "pop_unix_s", "queue_latency_s", "device_ts", "device_id",
         "payload", "distance", "speed",
     ]
-    by_device = {r[3]: r for r in table[1:]}
+    by_device = {r[4]: r for r in table[1:]}
     # Scalar payload sits in the payload column; dict columns blank.
-    assert by_device["wheel"][4:] == ["5", "", ""]
+    assert by_device["wheel"][5:] == ["5", "", ""]
     # Declared dict payload fans out; the payload column is blank.
-    assert by_device["treadmill"][2] == "1234"
-    assert by_device["treadmill"][4:] == ["", "1.5", "2.0"]
+    assert by_device["treadmill"][3] == "1234"
+    assert by_device["treadmill"][5:] == ["", "1.5", "2.0"]
     # An undeclared dict payload stays whole in the payload column.
-    assert json.loads(by_device["camera"][4]) == {"frame_index": 0}
+    assert json.loads(by_device["camera"][5]) == {"frame_index": 0}
 
 
 def test_queue_logger_without_dict_schemas_has_single_payload_column(tmp_path):
@@ -101,8 +101,8 @@ def test_queue_logger_without_dict_schemas_has_single_payload_column(tmp_path):
     dm.stop_queue_logger()
 
     table = _read(out)
-    assert table[0] == ["queue_elapsed", "packet_ts", "device_ts", "device_id", "payload"]
-    assert [r[4] for r in table[1:]] == ["3", "4"]
+    assert table[0] == ["push_unix_s", "pop_unix_s", "queue_latency_s", "device_ts", "device_id", "payload"]
+    assert [r[5] for r in table[1:]] == ["3", "4"]
 
 
 # --------------------------------------------------------------------------- #

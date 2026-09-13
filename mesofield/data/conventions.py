@@ -69,6 +69,28 @@ def frame_times_from_edges(
     return interpolate_edge_times(counts, times, edges)
 
 
+def edge_times_from_polls(
+    counts: np.ndarray, times: np.ndarray, edges: np.ndarray
+) -> np.ndarray:
+    """Time of each cumulative edge number, from a polled edge counter.
+
+    ``counts`` is the (non-decreasing) cumulative count read at ``times``. Edges
+    that arrived between two polls are spread evenly across that interval;
+    edges past the last change extrapolate at the mean edge period.
+    """
+    counts = np.asarray(counts, dtype=np.float64)
+    times = np.asarray(times, dtype=np.float64)
+    edges = np.asarray(edges, dtype=np.float64)
+    j = np.clip(np.searchsorted(counts, edges, side="left"), 1, len(counts) - 1)
+    c0, c1, t0, t1 = counts[j - 1], counts[j], times[j - 1], times[j]
+    out = t0 + (edges - c0) / (c1 - c0) * (t1 - t0)
+    changed = np.flatnonzero(np.diff(counts)) + 1
+    period = (times[changed[-1]] - times[changed[0]]) / (counts[changed[-1]] - counts[changed[0]])
+    past = edges > counts[-1]
+    out[past] = times[changed[-1]] + (edges[past] - counts[-1]) * period
+    return out
+
+
 def parse_psychopy_exp_start(value: str) -> datetime:
     """Parse PsychoPy's ``expStart`` (``2024-01-10 14h32.05.123456 -0500``)."""
     text = str(value).strip().replace("h", ":", 1)

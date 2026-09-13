@@ -1,0 +1,491 @@
+"""Build an analysis-ready NWB file from a recorded session.
+
+:func:`build` is a pure function of a session: it reads the ``manifest.json``
+and the files that manifest names -- nothing is globbed and no device, hardware,
+engine or GUI module is imported. :func:`check` runs first and separates fatal
+problems (refuse to build) from advisories (build, and record them in the file).
+Raw imaging is referenced in place via ``external_file``, never embedded.
+
+Every stream lands on one timeline whose zero is the session t0, resolved in
+tiers: the first frame-TTL edge on an NI counter, else the primary camera's
+first frame, else the procedure start time.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+from pathlib import Path
+from typing import Callable, NamedTuple, Optional
+
+import numpy as np
+import pandas as pd
+from mesokit_schema import AcquisitionManifest, ProducerEntry
+from pynwb import NWBHDF5IO, NWBFile, TimeSeries
+from pynwb.file import Subject
+from pynwb.image import ImageSeries
+
+from mesofield.clock import TimestampKind
+from mesofield.data import contract
+from mesofield.data.conventions import edge_times_from_polls, partition_parameters
+from mesofield.utils.atomic import atomic_path
+
+try:
+    from mesofield._version import __version__ as _MESOFIELD_VERSION
+except Exception:  # pragma: no cover
+    _MESOFIELD_VERSION = "0.0.0+unknown"
+
+#: A frame-TTL counter may disagree with the frame count by this much before the
+#: build is refused: max(frames, fraction of all frames). Smaller gaps are advisories.
+EDGE_MISMATCH_FATAL_FRAMES = 5
+EDGE_MISMATCH_FATAL_FRACTION = 0.001
+#: A device-minus-host clock slope beyond this is recorded as an advisory.
+DRIFT_ADVISORY_PPM = 100.0
+
+
+class Regime(str, Enum):
+    """How a stream's samples sit in time; decides its NWB timing fields."""
+
+    REGULAR = "regular"      # starting_time + rate
+    IRREGULAR = "irregular"  # timestamps
+    EVENT = "event"          # AnnotationSeries
+    INTERVAL = "interval"    # TimeIntervals
+
+
+class Mapping(NamedTuple):
+    """One row of :data:`MAPPING`: where a producer's stream goes in the file."""
+
+    regime: Regime
+    container: str
+    name: str        # "{name}": the producer's calibration name, else its device_id
+    unit: str
+    conversion: float
+    add: Callable[["_Builder", ProducerEntry, "Mapping"], None]
+
+
+@dataclass
+class Report:
+    fatal: list[str] = field(default_factory=list)
+    advisory: list[str] = field(default_factory=list)
+
+
+class BuildRefused(RuntimeError):
+    """The session failed a fatal pre-build check."""
+
+    def __init__(self, report: Report) -> None:
+        super().__init__("; ".join(report.fatal))
+        self.report = report
+
+
+@dataclass
+class _Session:
+    manifest_path: Path
+    manifest: AcquisitionManifest
+    timing: dict
+
+    @property
+    def root(self) -> Path:
+        return self.manifest_path.parent
+
+    def path(self, rel: str) -> Path:
+        return self.root / rel
+
+    def producer(self, device_id: str) -> Optional[ProducerEntry]:
+        return next((p for p in self.manifest.producers if p.device_id == device_id), None)
+
+    def parameters(self) -> dict:
+        rel = self.timing["session_files"].get("configuration")
+        if rel is None:
+            return {}
+        table = pd.read_csv(self.path(rel), dtype=str, keep_default_na=False)
+        return dict(zip(table["Parameter"], table["Value"]))
+
+    def ttl_cameras(self) -> list[tuple[ProducerEntry, Optional[ProducerEntry]]]:
+        return [
+            (p, self.producer(p.calibration["frame_ttl"]["counter"]))
+            for p in self.manifest.producers
+            if p.device_type == "camera" and p.calibration.get("frame_ttl")
+        ]
+
+
+# --------------------------------------------------------------------------- #
+# Raw readers
+# --------------------------------------------------------------------------- #
+def _frames(session: _Session, camera: ProducerEntry) -> tuple[list[dict], list[int]]:
+    """Per-frame metadata records and ``[width, height]`` from a camera's sidecar."""
+    doc = json.loads(session.path(camera.metadata_path).read_text(encoding="utf-8"))
+    if "frames" in doc:  # CV2Writer.finish (self-driven capture loop)
+        return doc["frames"], [int(doc["device"]["width"]), int(doc["device"]["height"])]
+    records = [rec for recs in doc.values() for rec in recs]
+    meta = records[0].get("camera_metadata", {}) if records else {}
+    if "Width" in meta:
+        return records, [int(meta["Width"]), int(meta["Height"])]
+    return records, [int(camera.calibration["width"]), int(camera.calibration["height"])]
+
+
+def _receipt_unix(session: _Session, camera: ProducerEntry, records: list[dict]) -> np.ndarray:
+    """Unix time each frame was received by software."""
+    basis = camera.time_basis
+    if basis.clock_source == "monotonic_s":
+        anchor = session.timing["clock_anchor"]
+        perf = np.array([rec["device_ts"] for rec in records], dtype=np.float64)
+        return anchor["unix_s"] + (perf - anchor["perf_counter_s"])
+    stamps = [rec.get("camera_metadata", rec)["TimeReceivedByCore"] for rec in records]
+    ns = pd.to_datetime(stamps, utc=True).as_unit("ns").asi8
+    return ns / 1e9 + basis.known_offset_s
+
+
+def _polls(session: _Session, counter: ProducerEntry) -> tuple[np.ndarray, np.ndarray]:
+    """Cumulative edge counts and the midpoint time of each counter read."""
+    table = pd.read_csv(session.path(counter.output_path))
+    times = (table["t_read_pre"].to_numpy() + table["t_read_post"].to_numpy()) / 2
+    return table["count"].to_numpy(), times
+
+
+def _rows(session: _Session, producer: ProducerEntry) -> pd.DataFrame:
+    return pd.read_csv(session.path(producer.output_path))
+
+
+# --------------------------------------------------------------------------- #
+# check
+# --------------------------------------------------------------------------- #
+def _load(target: str | Path, report: Report) -> Optional[_Session]:
+    path = Path(target)
+    path = path / "manifest.json" if path.is_dir() else path
+    if not path.is_file():
+        report.fatal.append(f"no manifest at {path}")
+        return None
+    try:
+        manifest = AcquisitionManifest.read(path)
+    except ValueError as exc:
+        report.fatal.append(f"unreadable manifest {path}: {exc}")
+        return None
+    migrate = f"convert it with `{contract.MIGRATE_COMMAND} {path.parent}`"
+    if manifest.schema_version not in contract.ACCEPTED_SCHEMA_VERSIONS:
+        report.fatal.append(
+            f"schema_version {manifest.schema_version} is not one of "
+            f"{sorted(contract.ACCEPTED_SCHEMA_VERSIONS)}; {migrate}"
+        )
+        return None
+    timing = manifest.extra.get(contract.EXTRA_KEY) or {}
+    if timing.get("raw_format") != contract.RAW_FORMAT:
+        report.fatal.append(
+            f"raw_format {timing.get('raw_format')} is not {contract.RAW_FORMAT} "
+            f"(a legacy session); {migrate}"
+        )
+        return None
+    return _Session(path, manifest, timing)
+
+
+def check(target: str | Path) -> Report:
+    """Validate a session against the acquisition contract before building.
+
+    ``target`` is a session directory (its ``manifest.json``) or a manifest path.
+    """
+    report = Report()
+    session = _load(target, report)
+    if session is None:
+        return report
+
+    for producer in session.manifest.producers:
+        key = (producer.device_type, producer.data_type)
+        if key not in MAPPING:
+            report.fatal.append(
+                f"{producer.device_id}: no NWB mapping for {key}; add a row to "
+                "mesofield.data.nwb.MAPPING"
+            )
+        for rel in (producer.output_path, producer.metadata_path):
+            if rel is None:
+                continue
+            if not session.path(rel).is_file():
+                report.fatal.append(f"{producer.device_id}: declared file {rel} does not exist")
+            elif session.path(rel).stat().st_size == 0:
+                report.fatal.append(f"{producer.device_id}: declared file {rel} is empty")
+    if report.fatal:
+        return report
+
+    primary = session.timing.get("primary_device")
+    ttl_ids = set()
+    for camera, counter in session.ttl_cameras():
+        ttl_ids.add(camera.device_id)
+        if counter is None or counter.data_type != "ttl_edges":
+            report.fatal.append(
+                f"{camera.device_id}: frame_ttl counter "
+                f"{camera.calibration['frame_ttl']['counter']!r} is not a declared ttl_edges stream"
+            )
+            continue
+        n_frames = len(_frames(session, camera)[0])
+        ppf = camera.calibration["frame_ttl"]["pulses_per_frame"]
+        edges = int(_polls(session, counter)[0][-1]) if len(_rows(session, counter)) else 0
+        gap = abs(edges / ppf - n_frames)
+        limit = max(EDGE_MISMATCH_FATAL_FRAMES, EDGE_MISMATCH_FATAL_FRACTION * n_frames)
+        summary = (
+            f"{camera.device_id}: {counter.device_id} counted {edges} edges for "
+            f"{n_frames} frames at {ppf} pulses/frame ({gap:g} frames apart)"
+        )
+        if gap > limit:
+            report.fatal.append(f"{summary}; tolerance is {limit:g} frames")
+        elif gap:
+            report.advisory.append(f"{summary}; within tolerance")
+
+    for producer in session.manifest.producers:
+        if producer.device_type == "camera":
+            if not _frames(session, producer)[0]:
+                message = f"{producer.device_id}: recorded no frames"
+                required = producer.device_id == primary or producer.device_id in ttl_ids
+                (report.fatal if required else report.advisory).append(message)
+        elif producer.file_type == "csv" and _rows(session, producer).empty:
+            report.advisory.append(f"{producer.device_id}: recorded no samples")
+
+    if not session.parameters().get("species"):
+        report.advisory.append("species is not set for the subject (required by DANDI)")
+    return report
+
+
+# --------------------------------------------------------------------------- #
+# build
+# --------------------------------------------------------------------------- #
+def _fit_comment(t: np.ndarray, delta: np.ndarray) -> tuple[str, float]:
+    slope, intercept = np.polyfit(t, delta, 1)
+    residual = delta - (slope * t + intercept)
+    comment = (
+        f"linear fit, for convenience only: slope {slope * 1e6:.3f} ppm, "
+        f"residual rms {residual.std() * 1e3:.3f} ms, span {t[-1] - t[0]:.1f} s"
+    )
+    return comment, slope * 1e6
+
+
+_SEX = {"m": "M", "male": "M", "f": "F", "female": "F", "o": "O", "other": "O"}
+
+
+class _Builder:
+    def __init__(self, session: _Session, advisories: list[str]) -> None:
+        self.session = session
+        self.advisories = advisories
+        self.frame_ttl: dict[str, dict] = {}
+        self.tz = timezone(timedelta(seconds=session.timing["clock_anchor"]["utc_offset_s"]))
+        self.t0, self.t0_tier = self._resolve_t0()
+
+    def _resolve_t0(self) -> tuple[float, str]:
+        session = self.session
+        for _camera, counter in session.ttl_cameras():
+            counts, times = _polls(session, counter)
+            return float(edge_times_from_polls(counts, times, [1])[0]), "first_counter_edge"
+        primary = session.producer(session.timing.get("primary_device", ""))
+        if primary is not None and primary.device_type == "camera":
+            records, _ = _frames(session, primary)
+            return float(_receipt_unix(session, primary, records[:1])[0]), "first_primary_frame"
+        self.advisories.append(
+            "session t0 fell to the weakest tier: the procedure start time, not a "
+            "hardware or frame event"
+        )
+        return session.manifest.started_at.timestamp(), "procedure_start"
+
+    def name(self, producer: ProducerEntry, row: Mapping) -> str:
+        return row.name.format(name=producer.calibration.get("name") or producer.device_id)
+
+    def timing_series(self, series: TimeSeries) -> None:
+        if "timing" not in self.nwb.processing:
+            self.nwb.create_processing_module(
+                "timing", "Raw clock comparisons between devices and the host."
+            )
+        self.nwb.processing["timing"].add(series)
+
+    def drift_series(
+        self, name: str, t_host: np.ndarray, delta: np.ndarray, description: str,
+        nominal_rate_hz: Optional[float] = None,
+    ) -> None:
+        """Store a device-minus-host clock delta raw, with a linear summary in ``comments``.
+
+        With ``nominal_rate_hz`` the device clock is a frame index at that rate, so
+        the slope is mostly the camera's true rate error, reported as an implied
+        frame rate rather than as drift.
+        """
+        comment, ppm = _fit_comment(t_host, delta)
+        if nominal_rate_hz:
+            comment += f"; implied frame rate {nominal_rate_hz * (1 + ppm * 1e-6):.4f} Hz"
+        elif abs(ppm) > DRIFT_ADVISORY_PPM:
+            self.advisories.append(f"{name}: clock drift {ppm:.1f} ppm exceeds {DRIFT_ADVISORY_PPM:g} ppm")
+        self.timing_series(TimeSeries(
+            name=name, data=delta, unit="s", timestamps=t_host - self.t0,
+            description=description, comments=comment,
+        ))
+
+    def nwbfile(self) -> NWBFile:
+        manifest = self.session.manifest
+        identity = manifest.session
+        params = self.session.parameters()
+        subject_vars, _, _ = partition_parameters(params)
+        dob = params.get("DOB")
+        self.nwb = NWBFile(
+            session_description=f"{identity.protocol or 'mesofield'} task-{identity.task}",
+            identifier=f"{identity.subject}_{identity.session}_{manifest.content_hash()[:16]}",
+            session_start_time=datetime.fromtimestamp(self.t0, tz=self.tz),
+            session_id=f"ses-{identity.session}",
+            experimenter=[identity.experimenter] if identity.experimenter else None,
+            protocol=identity.protocol,
+            subject=Subject(
+                subject_id=identity.subject,
+                species=params.get("species") or None,
+                sex=_SEX.get(params.get("sex", "").lower(), "U"),
+                genotype=params.get("genotype") or None,
+                date_of_birth=pd.to_datetime(dob).to_pydatetime().replace(tzinfo=self.tz) if dob else None,
+                weight=f"{params['weight_g']} g" if params.get("weight_g") else None,
+                description=json.dumps(subject_vars),
+            ),
+        )
+        for producer in manifest.producers:
+            row = MAPPING[(producer.device_type, producer.data_type)]
+            row.add(self, producer, row)
+        self.nwb.add_scratch(
+            json.dumps({
+                "builder": self.session.timing.get("builder", "mesofield.data.nwb"),
+                "mesofield_version": _MESOFIELD_VERSION,
+                "manifest": self.session.manifest_path.name,
+                "manifest_sha256": manifest.content_hash(),
+                "schema_version": manifest.schema_version,
+                "raw_format": self.session.timing["raw_format"],
+                "session_t0_unix_s": self.t0,
+                "session_t0_tier": self.t0_tier,
+                "clock_anchor": self.session.timing["clock_anchor"],
+                "frame_ttl": self.frame_ttl,
+                "advisories": self.advisories,
+            }, indent=2),
+            name="provenance",
+            description="How this file was built from the raw session.",
+        )
+        if self.advisories:
+            self.nwb.add_scratch(
+                "\n".join(self.advisories), name="advisories",
+                description="Pre-build and build-time advisories: the session built, but check these.",
+            )
+        return self.nwb
+
+
+def build(target: str | Path) -> Path:
+    """Check a session, then write ``sub-*_ses-*_task-*_<start>.nwb`` at its root.
+
+    Raises :class:`BuildRefused` when :func:`check` reports a fatal problem. The
+    file is written to a temporary sibling and moved into place only on success.
+    """
+    report = check(target)
+    if report.fatal:
+        raise BuildRefused(report)
+    session = _load(target, Report())
+    nwbfile = _Builder(session, list(report.advisory)).nwbfile()
+    identity = session.manifest.session
+    stem = f"sub-{identity.subject}_ses-{identity.session}"
+    if identity.task:
+        stem += f"_task-{identity.task}"
+    out = session.root / f"{stem}_{session.manifest.started_at:%Y%m%dT%H%M%S}.nwb"
+    with atomic_path(out) as tmp:
+        with NWBHDF5IO(str(tmp), "w") as io:
+            io.write(nwbfile)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Streams
+# --------------------------------------------------------------------------- #
+_KIND = {
+    TimestampKind.RECEIPT: "when software received each frame",
+    TimestampKind.DERIVED: "exposure onsets interpolated from the frame-TTL edge counter",
+}
+
+
+def _add_camera(b: _Builder, camera: ProducerEntry, row: Mapping) -> None:
+    records, dimension = _frames(b.session, camera)
+    if not records:
+        return
+    name = b.name(camera, row)
+    receipt = _receipt_unix(b.session, camera, records)
+    counter = next((c for cam, c in b.session.ttl_cameras() if cam.device_id == camera.device_id), None)
+    kind, timestamps = TimestampKind.RECEIPT, receipt
+    if counter is not None:
+        ppf = camera.calibration["frame_ttl"]["pulses_per_frame"]
+        counts, times = _polls(b.session, counter)
+        timestamps = edge_times_from_polls(counts, times, 1 + ppf * np.arange(len(records)))
+        kind = TimestampKind.DERIVED
+        b.frame_ttl[camera.device_id] = {
+            "counter": counter.device_id, "pulses_per_frame": ppf,
+            "edges": int(counts[-1]), "frames": len(records),
+        }
+        b.timing_series(TimeSeries(
+            name=f"{name}_receipt_latency", data=receipt - timestamps, unit="s",
+            timestamps=timestamps - b.t0,
+            description="Receipt time minus exposure time per frame: transfer latency, not drift.",
+        ))
+    if camera.sampling_rate_hz and len(records) > 1:
+        index_s = np.arange(len(records)) / camera.sampling_rate_hz
+        b.drift_series(
+            f"{name}_clock_delta", timestamps, index_s - (timestamps - timestamps[0]),
+            f"Camera clock (frame index / nominal rate) minus host clock ({_KIND[kind]}), "
+            "relative to the first frame.",
+            nominal_rate_hz=camera.sampling_rate_hz,
+        )
+    device = b.nwb.create_device(name=camera.device_id, description=f"{camera.device_type} ({camera.file_type})")
+    b.nwb.add_acquisition(ImageSeries(
+        name=name, format="external", external_file=[camera.output_path],
+        starting_frame=[0], dimension=dimension, timestamps=timestamps - b.t0,
+        device=device,
+        description=f"Frames referenced in place. Timestamps: {kind.value}, {_KIND[kind]}.",
+    ))
+
+
+def _add_treadmill(b: _Builder, treadmill: ProducerEntry, row: Mapping) -> None:
+    table = _rows(b.session, treadmill)
+    if table.empty:
+        return
+    name = b.name(treadmill, row)
+    host = table["timestamp"].to_numpy(dtype=np.float64)
+    receipt = "Timestamps: receipt, when the host read each serial line."
+    b.nwb.add_acquisition(TimeSeries(
+        name=f"{name}_speed", data=table["speed"].to_numpy(), unit=row.unit,
+        conversion=row.conversion, timestamps=host - b.t0, description=receipt,
+    ))
+    b.nwb.add_acquisition(TimeSeries(
+        name=f"{name}_distance", data=table["distance"].to_numpy(), unit="m",
+        conversion=row.conversion, timestamps=host - b.t0, description=receipt,
+    ))
+    device_s = table["device_us"].to_numpy(dtype=np.float64) / 1e6
+    b.drift_series(
+        f"{name}_clock_delta", host, (device_s - device_s[0]) - (host - host[0]),
+        "Treadmill clock (device_us, sample time) minus host clock (serial read, "
+        "receipt), relative to the first sample.",
+    )
+
+
+def _add_samples(b: _Builder, producer: ProducerEntry, row: Mapping) -> None:
+    table = _rows(b.session, producer)
+    if table.empty:
+        return
+    b.nwb.add_acquisition(TimeSeries(
+        name=b.name(producer, row), data=pd.to_numeric(table["payload"]).to_numpy(),
+        unit=row.unit, conversion=row.conversion,
+        timestamps=table["timestamp"].to_numpy(dtype=np.float64) - b.t0,
+        description="Timestamps: receipt, when the host read each sample.",
+    ))
+
+
+def _add_ttl_edges(b: _Builder, counter: ProducerEntry, row: Mapping) -> None:
+    counts, times = _polls(b.session, counter)
+    b.nwb.add_acquisition(TimeSeries(
+        name=b.name(counter, row), data=counts, unit=row.unit, timestamps=times - b.t0,
+        description=(
+            "Cumulative rising edges on the NI counter, read once per poll. Timestamps "
+            "are read midpoints; edges between two polls are not individually timed."
+        ),
+    ))
+
+
+#: (device_type, data_type) -> where the stream goes. A stream that does not fit
+#: is a reviewed change to this table, never a per-session override.
+MAPPING: dict[tuple[str, str], Mapping] = {
+    ("camera", "frames"): Mapping(Regime.IRREGULAR, "acquisition", "{name}", "", 1.0, _add_camera),
+    ("camera", "video"): Mapping(Regime.IRREGULAR, "acquisition", "{name}", "", 1.0, _add_camera),
+    ("encoder", "treadmill"): Mapping(Regime.IRREGULAR, "acquisition", "treadmill", "m/s", 1e-3, _add_treadmill),
+    ("encoder", "samples"): Mapping(Regime.IRREGULAR, "acquisition", "{name}", "counts", 1.0, _add_samples),
+    ("nidaq", "ttl_edges"): Mapping(Regime.IRREGULAR, "acquisition", "{name}_edge_count", "edges", 1.0, _add_ttl_edges),
+}

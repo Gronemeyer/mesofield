@@ -82,6 +82,7 @@ Beyond acquisition, the CLI is grouped by task — run `mesofield <group> --help
 | --- | --- |
 | `mesofield launch \| init \| playback \| viewer` | acquisition workflow |
 | `mesofield rig ...` | manage this machine's canonical `hardware.yaml` rigs |
+| `mesofield nwb ...` | check sessions and build analysis-ready NWB files |
 | `mesofield process ...` | batch-process and convert recorded data |
 | `mesofield tools ...` | setup, export, and diagnostic utilities |
 

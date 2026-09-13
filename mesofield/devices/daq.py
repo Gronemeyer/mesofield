@@ -1,19 +1,18 @@
-"""NI-DAQ device: external start-trigger + TTL edge counter.
+"""NI-DAQ: camera start trigger out, frame-TTL edge counter in.
 
-Registered as a :class:`~mesofield.devices.base.BaseDataProducer` so its TTL
-rising edges flow onto the session dataqueue via :meth:`record` and into the
-AcquisitionManifest like any other producer.
+The counter input (``ctr``, terminal PFI0 by default) receives a camera's
+exposure-out TTL: ``pulses_per_frame`` rising edges per frame, declared in that
+camera's ``frame_ttl`` config. The counter is then the exposure clock for that
+camera only. The DO line (``lines``) carries a start pulse for a camera in
+external-trigger mode.
 
-Dual purpose, preserved from the original engine-driven design:
-
-1. On :meth:`start` the counter input is armed *first* (begins counting),
-   then a single pulse is written on the digital-output line to tell a
-   separate system to go. Arming before pulsing means the first TTL returned
-   by that system is never missed.
-2. A background thread polls the counter and records one row per new rising
-   edge (payload is the cumulative edge count: 1, 2, 3, ...) -- the marker
-   downstream parsers align against (``dataqueue_device_match="nidaq"`` in
-   ``psychopy_device.Psychopy``).
+:meth:`arm` starts counting before any device starts, so no edge is missed
+whether the camera waits for the trigger or free-runs. :meth:`start` pulses the
+DO line; ``start_order`` 100 puts it after every camera. A background thread
+polls the cumulative count and records one row per poll,
+``{poll_seq, t_read_pre, t_read_post, count}``, on
+:func:`mesofield.clock.unix_now`. Edges between two polls are not individually
+timed.
 
 ``nidaqmx`` is imported lazily so this module loads on machines without the NI
 driver; ``development_mode`` short-circuits every hardware call.
@@ -23,26 +22,37 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, ClassVar, Dict, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, Optional
 
-from mesofield import DeviceRegistry
+from mesofield import DeviceRegistry, clock
+from mesofield.clock import TimestampKind
 from mesofield.devices.base import BaseDataProducer
+
+if TYPE_CHECKING:
+    from mesofield.config import ExperimentConfig
 
 
 @DeviceRegistry.register("nidaq")
 class Nidaq(BaseDataProducer):
-    """External start-trigger + TTL edge counter on an NI-DAQ board."""
+    """Camera start trigger + frame-TTL edge counter on an NI-DAQ board."""
 
     device_type: ClassVar[str] = "nidaq"
     file_type: ClassVar[str] = "csv"
     bids_type: ClassVar[Optional[str]] = "beh"
     data_type: ClassVar[str] = "ttl_edges"
+    start_order: ClassVar[int] = 100
+    timestamp_kind: ClassVar[TimestampKind] = TimestampKind.EXPOSURE
 
     dataqueue_payload_schema: ClassVar[Optional[dict]] = {
         "device_id": "nidaq",
-        "payload_format": "scalar",
-        "payload_fields": {"pulse": "int"},
-        "description": "One row per counter rising edge; payload is the cumulative edge count.",
+        "payload_format": "dict",
+        "payload_fields": {
+            "poll_seq": "int",
+            "t_read_pre": "float",
+            "t_read_post": "float",
+            "count": "int",
+        },
+        "description": "One row per counter poll; count is the cumulative rising-edge count since arm.",
     }
 
     def __init__(self, cfg: Optional[Dict[str, Any]] = None, **kwargs: Any) -> None:
@@ -59,31 +69,25 @@ class Nidaq(BaseDataProducer):
         self.development_mode: bool = bool(self.cfg.get("development_mode", False))
 
         self._ci: Any = None
-        self._do: Any = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        # Running tally of TTL rising edges since the last start(); recorded as
-        # the payload so the saved CSV counts up (1, 2, 3, ...). Also drives the
-        # GUI indicator.
+        # Cumulative edge count at the latest poll; drives the GUI indicator.
         self.pulse_count: int = 0
+        self.trigger_unix_s: Optional[float] = None
+        self._poll_seq = 0
 
     # -- hardware helpers ------------------------------------------------
     def _close_tasks(self) -> None:
-        """Close and drop the CI/DO tasks (no device reset)."""
-        for name in ("_ci", "_do"):
-            task = getattr(self, name)
-            if task is not None:
-                try:
-                    task.close()
-                except Exception as exc:
-                    self.logger.debug(f"{name} close failed: {exc}")
-            setattr(self, name, None)
+        if self._ci is not None:
+            try:
+                self._ci.close()
+            except Exception as exc:
+                self.logger.debug(f"counter close failed: {exc}")
+            self._ci = None
 
     def reset(self) -> None:
-        """Stop the worker (if running) and reset the NI-DAQ device."""
-        if self._thread and self._thread.is_alive():
-            self.stop()
-        self._close_tasks()
+        """Stop polling (if running) and reset the NI-DAQ device."""
+        self._halt()
         if self.development_mode:
             return
         import nidaqmx.system
@@ -108,66 +112,85 @@ class Nidaq(BaseDataProducer):
             self.logger.error(f"NI-DAQ connection failed: {exc}")
 
     # -- lifecycle -------------------------------------------------------
-    def start(self) -> bool:
-        # Both start_all() and PupilEngine.exec_sequenced_event call start();
-        # the first wins, later calls are no-ops.
-        if self._thread and self._thread.is_alive():
-            return False
-
-        self._stop_event.clear()
+    def arm(self, config: "ExperimentConfig") -> None:
+        """Start counting and polling; the trigger waits for :meth:`start`."""
+        self._halt()
+        super().arm(config)
         self.pulse_count = 0
-
+        self._poll_seq = 0
+        self.trigger_unix_s = None
         if not self.development_mode:
             import nidaqmx
             from nidaqmx.constants import Edge
 
-            # Free any task handles a previous start left open. Do NOT reset the
-            # device here: reset_device() is async and leaves the board "being
-            # reset", which fails the counter's routing request on the next
-            # start (-89130 Device not available for routing).
-            self._close_tasks()
-
-            # 1) Arm the counter FIRST so no returned TTL is missed.
+            # Do NOT reset the device here: reset_device() is async and fails the
+            # counter's routing request that follows (-89130).
             self._ci = nidaqmx.Task(new_task_name=f"{self.device_id}_counter")
             self._ci.ci_channels.add_ci_count_edges_chan(
                 f"{self.device_name}/{self.ctr}", edge=Edge.RISING, initial_count=0
             )
             self._ci.start()
-
-            # 2) Then pulse the DO line once to start the external system.
-            self._do = nidaqmx.Task(new_task_name=f"{self.device_id}_trigger")
-            self._do.do_channels.add_do_chan(f"{self.device_name}/{self.lines}")
-            self._do.write(True)
-            time.sleep(self.pulse_width)
-            self._do.write(False)
-
+        self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._worker, name=f"Nidaq-{self.device_id}", daemon=True
         )
         self._thread.start()
+
+    def start(self) -> bool:
+        """Pulse the DO start trigger, stamping the command time."""
+        if self.development_mode:
+            self.trigger_unix_s = clock.unix_now()
+        else:
+            import nidaqmx
+
+            with nidaqmx.Task(new_task_name=f"{self.device_id}_trigger") as do:
+                do.do_channels.add_do_chan(f"{self.device_name}/{self.lines}")
+                self.trigger_unix_s = clock.unix_now()
+                do.write(True)
+                time.sleep(self.pulse_width)
+                do.write(False)
         return super().start()
 
+    def _read_count(self) -> int:
+        """Cumulative edge count since arm (unchanged in development mode)."""
+        return int(self._ci.read()) if self._ci is not None else self.pulse_count
+
+    def _poll(self) -> None:
+        t_pre = clock.unix_now()
+        self.pulse_count = self._read_count()
+        t_post = clock.unix_now()
+        self.record(
+            {"poll_seq": self._poll_seq, "t_read_pre": t_pre, "t_read_post": t_post,
+             "count": self.pulse_count},
+            t_pre,
+        )
+        self._poll_seq += 1
+
     def _worker(self) -> None:
-        """Poll the counter and record one row per new rising edge."""
-        prev = 0
         while not self._stop_event.is_set():
-            if self._ci is not None:
-                count = int(self._ci.read())
-                ts = time.time()
-                for _ in range(count - prev):
-                    self.pulse_count += 1
-                    self.record(self.pulse_count, ts)
-                prev = count
+            self._poll()
             self._stop_event.wait(self.poll_interval)
 
-    def stop(self) -> bool:
+    def _halt(self) -> None:
+        """Stop polling, take one last reading, and release the counter."""
         self._stop_event.set()
-        if self._thread and self._thread.is_alive():
+        if self._thread is not None:
             self._thread.join(timeout=2.0)
+            self._poll()
         self._thread = None
         self._close_tasks()
+
+    def stop(self) -> bool:
+        self._halt()
         return super().stop()
 
     def shutdown(self) -> None:
-        if self.is_running:
-            self.stop()
+        self.stop()
+
+    def timing_metadata(self) -> Dict[str, Any]:
+        meta = super().timing_metadata()
+        meta.update({
+            "poll_interval_s": self.poll_interval,
+            "trigger_command_unix_s": self.trigger_unix_s,
+        })
+        return meta

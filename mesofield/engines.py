@@ -9,9 +9,7 @@ Three flavours are provided, all subclasses of
     the circular buffer in :meth:`MesoEngine.exec_sequenced_event`.
 
 ``PupilEngine``
-    Drives the pupil camera; optionally pulses an NI-DAQ line at
-    sequence start (used for synchronisation with downstream
-    instruments).
+    Drives the pupil camera; streams images out of the circular buffer.
 
 ``DevEngine``
     Hardware-free development engine. Streams whatever the camera
@@ -165,12 +163,10 @@ class MesoEngine(MDAEngine):
 
 
 class PupilEngine(MDAEngine):
-    """MDA engine for the pupil camera with optional NI-DAQ triggering.
+    """MDA engine for the pupil camera.
 
-    On :meth:`setup_sequence` an NI-DAQ object may be loaded from the
-    sequence metadata; on :meth:`exec_sequenced_event` that NI-DAQ is
-    pulsed at sequence start so other instruments can synchronise.
-    Subclasses :class:`pymmcore_plus.mda.MDAEngine`.
+    The NI-DAQ is started by ``HardwareManager.start_all``, never from this
+    engine's thread. Subclasses :class:`pymmcore_plus.mda.MDAEngine`.
     """
 
     def __init__(self, mmc, use_hardware_sequencing: bool = True) -> None:
@@ -184,24 +180,15 @@ class PupilEngine(MDAEngine):
     def set_config(self, cfg: 'ExperimentConfig') -> None:
         """Bind a live :class:`~mesofield.config.ExperimentConfig`.
 
-        Caches the configured NI-DAQ device and (when more than one
-        ``CMMCorePlus`` is in play) a reference to the primary core.
+        Caches a reference to the primary core when more than one
+        ``CMMCorePlus`` is in play.
         """
         self._config = cfg
-        self.nidaq = cfg.hardware.nidaq
         if len(self._config._cores) > 1:
             self._mmc1 = cfg._cores[0]
         else:
             self._mmc1 = None
 
-    def setup_sequence(self, sequence: useq.MDASequence) -> SummaryMetaV1 | None:
-        """Resolve the NI-DAQ from sequence metadata and reset it for the run."""
-        self.nidaq = sequence.metadata.get("nidaq")
-        if self.nidaq is not None:
-            self.nidaq.reset()
-        self.logger.debug(f'setup_sequence loaded Nidaq: {self.nidaq}')
-        return super().setup_sequence(sequence)
-        
     def exec_sequenced_event(self, event: 'SequencedEvent') -> Iterable['PImagePayload']:
         """Execute a sequenced (triggered) event and return the image data.
 
@@ -213,11 +200,6 @@ class PupilEngine(MDAEngine):
 
         t0 = event.metadata.get("runner_t0") or time.perf_counter()
         event_t0_ms = (time.perf_counter() - t0) * 1000
-
-        #https://github.com/pymmcore-plus/useq-schema/issues/213 
-        if self.nidaq is not None:# and self.io_type == "DO":
-            self.nidaq.start()
-
 
         # Start sequence
         # Note that the overload of startSequenceAcquisition that takes a camera

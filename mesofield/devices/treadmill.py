@@ -15,12 +15,16 @@ line is recorded as a dict ``{"distance": float, "speed": float,
 "device_us": int|None}`` so that the default
 :meth:`BaseDataProducer.save_data` writes a 4-column CSV
 (``timestamp,distance,speed,device_us``).
+
+``device_us`` is the Teensy's 64-bit microsecond counter since power-on; it
+does not wrap. The firmware transmits only while the wheel is moving.
 """
 from __future__ import annotations
 
 from typing import Any, ClassVar, Dict, Optional, Tuple
 
 from mesofield import DeviceRegistry
+from mesofield.clock import TimestampKind
 from mesofield.devices.base import BaseSerialDevice
 
 
@@ -37,6 +41,7 @@ class EncoderSerialInterface(BaseSerialDevice):
     file_type: ClassVar[str] = "csv"
     bids_type: ClassVar[Optional[str]] = "beh"
     default_baudrate: ClassVar[int] = 192000
+    data_type: ClassVar[str] = "treadmill"
 
     # parse_line returns a dict {distance, speed, device_us}, so the dataqueue
     # payload column holds a dict-repr.
@@ -109,6 +114,14 @@ class EncoderSerialInterface(BaseSerialDevice):
             return None
 
         return {"distance": distance, "speed": speed, "device_us": device_us}, None
+
+    def timing_metadata(self) -> Dict[str, Any]:
+        meta = super().timing_metadata()
+        meta["device_clock"] = {
+            "column": "device_us", "units": "us",
+            "timestamp_kind": TimestampKind.EXPOSURE.value,
+        }
+        return meta
 
     # -- Convenience wrapper for firmware commands ---------------------
     def send_command(self, command: str) -> bytes:

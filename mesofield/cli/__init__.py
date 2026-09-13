@@ -6,6 +6,7 @@ the top level, plus four command groups:
 \b
     mesofield launch | init | playback | viewer   acquisition workflow
     mesofield rig ...        manage canonical hardware.yaml rigs
+    mesofield nwb ...        check sessions and build NWB files
     mesofield process ...    batch-process & convert recorded data
     mesofield tools ...      setup, export, and diagnostic utilities
 
@@ -23,6 +24,7 @@ os.environ.setdefault("PYDEVD_DISABLE_FILE_VALIDATION", "1")
 
 from ._richhelp import RichGroup
 from .acquire import init, launch, playback, viewer
+from .nwb import nwb
 from .process import process
 from .rig import rig
 from .tools import tools
@@ -46,6 +48,7 @@ cli.add_command(viewer)
 
 # --- Command groups ---
 cli.add_command(rig)
+cli.add_command(nwb)
 cli.add_command(process)
 cli.add_command(tools)
 

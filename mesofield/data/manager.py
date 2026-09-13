@@ -21,10 +21,9 @@ import csv
 import json
 import threading
 import time
-from datetime import datetime
-
 import pandas as pd
 
+from mesofield import clock
 from mesofield.config import ExperimentConfig
 from mesofield.data.writer import OMEWriter, CV2Writer
 from mesofield.utils._logger import get_logger, log_this_fr, hyperlink
@@ -35,7 +34,7 @@ class DataPacket:
     """Entry in :class:`DataQueue`."""
 
     device_id: str
-    timestamp: datetime
+    push_unix_s: float
     payload: Any
     device_ts: float | None = None
     meta: Dict[str, Any] = field(default_factory=dict)
@@ -56,14 +55,11 @@ class DataQueue:
         device_id: str,
         payload: Any,
         *,
-        timestamp: datetime | None = None,
         device_ts: float | None = None,
         **meta: Any,
     ) -> None:
-        """Add a new data packet to the queue."""
-        if timestamp is None:
-            timestamp = datetime.now()
-        self._queue.put(DataPacket(device_id, timestamp, payload, device_ts, meta))
+        """Add a new data packet to the queue, stamped with :func:`clock.unix_now`."""
+        self._queue.put(DataPacket(device_id, clock.unix_now(), payload, device_ts, meta))
 
     def pop(self, block: bool = True, timeout: float | None = None) -> DataPacket:
         """Return the next :class:`DataPacket` from the queue."""
@@ -163,6 +159,7 @@ class DataSaver:
             if not device:
                 continue
             try:
+                path = getattr(device, "output_path", None) or path
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 device.output_path = path
                 if hasattr(device, "save_data"):
@@ -204,7 +201,11 @@ class DataSaver:
             self.logger.error(f"Error saving timestamps: {e}")
 
 
-QUEUE_COLUMNS = ("queue_elapsed", "packet_ts", "device_ts", "device_id", "payload")
+# push_unix_s: when the device emitted (receipt); pop_unix_s: when the logger
+# wrote the row (dequeue). Both on clock.unix_now().
+QUEUE_COLUMNS = (
+    "push_unix_s", "pop_unix_s", "queue_latency_s", "device_ts", "device_id", "payload",
+)
 
 
 class DataManager:
@@ -343,8 +344,8 @@ class DataManager:
         self._queue_file.flush()
 
     def _queue_row(self, pkt: DataPacket) -> list[Any]:
-        now = time.perf_counter()  # Use monotonic time for consistency
-        base = [now, pkt.timestamp, pkt.device_ts, pkt.device_id]
+        pop = clock.unix_now()
+        base = [pkt.push_unix_s, pop, pop - pkt.push_unix_s, pkt.device_ts, pkt.device_id]
         payload = pkt.payload
         blanks = [""] * len(self._payload_keys)
         if isinstance(payload, dict):

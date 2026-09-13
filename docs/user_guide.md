@@ -180,6 +180,36 @@ The `manifest.json` is a typed `AcquisitionManifest` (from
 metadata sidecar, and any calibration constants. Downstream analysis
 tools read the manifest instead of globbing.
 
+## Building an NWB file
+
+`mesofield nwb check <session>` validates a session against its manifest, and
+`mesofield nwb build <session>` writes `sub-<id>_ses-<id>_task-<id>_<start>.nwb`
+at the session root. `<session>` is a session directory, or one manifest file
+when a directory holds several runs.
+
+Every stream lands on one timeline. Time zero is the first frame-TTL edge on the
+NI counter when a camera declares one, else the primary camera's first frame,
+else the procedure start. A camera whose exposure-out TTL is wired to the
+counter says so in its hardware config, which puts its frames on the counter's
+timeline:
+
+```json
+"frame_ttl": {"counter": "nidaq", "pulses_per_frame": 2}
+```
+
+Raw imaging stays where it is and is referenced from the file. Each device's
+clock is compared with the host clock and stored raw under `processing/timing`.
+
+`check` refuses a session with a missing or empty declared file, a stream with
+no NWB mapping, or a frame-TTL count that disagrees with the frame count.
+Smaller problems (clock drift, a weak time zero, missing species) still build,
+and are written into the file under `scratch/advisories`.
+
+`mesofield rig timing-check <experiment.json>` records a short session on the
+rig, builds it, holds it to `mesofield/data/timing_bounds.yaml`, and appends the
+measured values to `rig/timing_baseline.csv`. Run it before releases and after
+any hardware change.
+
 ## Embedded IPython console
 
 Toolbar → **Toggle Console**. The kernel pre-binds:

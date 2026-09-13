@@ -1,0 +1,33 @@
+memory_buffer_size: 1000
+
+camera:
+  type: mock_camera
+  primary: true
+  width: 16
+  height: 12
+  frame_interval_ms: 20
+  frame_ttl:
+    counter: ttl
+    pulses_per_frame: 2
+  output:
+    suffix: meso
+    file_type: ome.tiff
+    bids_type: func
+
+ttl:
+  type: mock_ttl_counter
+  camera: camera
+  pulses_per_frame: 2
+  poll_interval: 0.01
+  output:
+    suffix: nidaq
+    file_type: csv
+    bids_type: beh
+
+treadmill:
+  type: mock_treadmill
+  sample_interval_ms: 20
+  output:
+    suffix: treadmill
+    file_type: csv
+    bids_type: beh

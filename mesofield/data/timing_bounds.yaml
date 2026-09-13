@@ -1,0 +1,67 @@
+# Timing bounds, held by tests/test_timing_golden.py (golden) and
+# `mesofield rig timing-check` (rig). Metrics are measured per stream by
+# mesofield.data.timing_check.measure. A key "<stream>:<metric>" bounds one stream
+# and overrides a plain "<metric>" key, which bounds every stream.
+# Changing a number is a reviewed change: update its reason in the same commit.
+
+golden:
+  # The golden session is fixed data, so these are narrow windows around the values
+  # measured when it was recorded (tests/fixtures/make_timing_golden.py, 2026-09-13).
+  # Movement means the builder's interpolation or clock arithmetic changed.
+  frame_edge_gap:
+    max_abs: 0
+    required: true
+    reason: The mock counter receives exactly pulses_per_frame edges per recorded frame and is read once more after the camera stops.
+  camera:clock_delta_ppm:
+    min: 91
+    max: 112
+    required: true
+    reason: Recorded 101.5 ppm; mock pacing jitter over a 10 s recording, not drift.
+  camera:clock_delta_residual_ms:
+    min: 7.4
+    max: 9.1
+    reason: Recorded 8.23 ms of OS sleep jitter in the mock camera loop.
+  camera:clock_delta_max_step_ms:
+    max: 30
+    reason: Recorded 26.9 ms; a larger step means the builder re-ordered or dropped frames.
+  treadmill:clock_delta_ppm:
+    max_abs: 2
+    required: true
+    reason: Recorded -0.54 ppm; the mock treadmill's device clock is the host clock.
+  treadmill:clock_delta_residual_ms:
+    max: 0.05
+    reason: Recorded 0.009 ms; the mock samples device and host time back to back.
+  treadmill:clock_delta_max_step_ms:
+    max: 0.1
+    reason: Recorded 0.037 ms.
+  receipt_latency_p99_ms:
+    min: 7
+    max: 8.7
+    reason: Recorded 7.87 ms; the mock counter is polled every 10 ms, so exposure estimates trail receipt by up to one poll.
+  anchor_uncertainty_ms:
+    max: 1
+    reason: The anchor is taken at a system-clock tick; GetSystemTimePreciseAsFileTime ticks in well under 1 ms.
+
+rig:
+  frame_edge_gap:
+    max_abs: 2
+    required: true
+    reason: The mesoscope's exposure-out TTL reaches the NI counter as pulses_per_frame edges per frame; up to 2 frames may be exposed but not delivered when acquisition stops. Required because the rig's triggered camera must be on the counter timeline.
+  clock_delta_ppm:
+    max_abs: 5000
+    reason: A camera's delta compares frame index / configured fps with host time, so its slope is mostly the gap between configured and actual frame rate (Dhyana measured -1529 ppm, ~49.92 fps, on 2026-09-13), not drift. Beyond 0.5% the configured fps is wrong.
+  treadmill:clock_delta_ppm:
+    max_abs: 100
+    reason: device_us is the Teensy's own oscillator; crystals are rated around +/-50 ppm, so beyond 100 ppm the clock is failing.
+  clock_delta_residual_ms:
+    max: 10
+    reason: The counter is polled every ~15 ms (Windows timer resolution); bracketed interpolation puts edge-time error near poll/sqrt(12) = 4.5 ms rms, and receipt-based cameras add MMCore transfer jitter.
+  clock_delta_max_step_ms:
+    max: 50
+    reason: At 50 fps a step over ~2.5 frames means dropped frames or a clock jump, and the session should be rejected.
+  receipt_latency_p99_ms:
+    max: 100
+    reason: More than 5 frames (at 50 fps) between exposure and receipt means MMCore's circular buffer is backing up toward overflow.
+  anchor_uncertainty_ms:
+    max: 1
+    reason: A tick above 1 ms means the host is on a coarse system clock and every host timestamp is quantised to it.

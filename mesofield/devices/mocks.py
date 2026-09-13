@@ -53,9 +53,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Dict, Optional
 
 import numpy as np
 
-from mesofield import DeviceRegistry
+from mesofield import DeviceRegistry, clock
+from mesofield.clock import TimestampKind
 from mesofield.devices.base import BaseDataProducer
 from mesofield.devices.base_camera import BaseCamera
+from mesofield.devices.daq import Nidaq
 
 if TYPE_CHECKING:
     from mesofield.config import ExperimentConfig
@@ -110,7 +112,7 @@ class MockEncoderDevice(BaseDataProducer):
             # Wall-clock timestamp, matching the real wheel (SerialWorker) and the
             # mock camera. The Qt live-plot adapter rebases it to a 0-based x for
             # display, so the recorded CSV/dataqueue stays in real time.
-            self.record(random.randint(1, 10), ts=time.time())
+            self.record(random.randint(1, 10), ts=clock.unix_now())
             self._stop_event.wait(self.sample_interval_s)
 
     def start(self) -> bool:
@@ -139,6 +141,7 @@ class MockEncoderDevice(BaseDataProducer):
 # ---------------------------------------------------------------------------
 
 
+@DeviceRegistry.register("mock_treadmill")
 class MockTreadmillDevice(BaseDataProducer):
     """Synthetic treadmill that mimics the real :class:`EncoderSerialInterface`.
 
@@ -184,6 +187,14 @@ class MockTreadmillDevice(BaseDataProducer):
         self._peak_speed: float = float(self.cfg.get("speed_mm_s", 8.0))
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    def timing_metadata(self) -> Dict[str, Any]:
+        meta = super().timing_metadata()
+        meta["device_clock"] = {
+            "column": "device_us", "units": "us",
+            "timestamp_kind": TimestampKind.EXPOSURE.value,
+        }
+        return meta
 
     def _run_loop(self) -> None:
         import math
@@ -306,8 +317,9 @@ class MockFrameProducer(BaseCamera, BaseDataProducer):
 
     def _run_loop(self) -> None:
         rng = np.random.default_rng(seed=0)
+        next_frame = time.perf_counter()
         while not self._stop_event.is_set():
-            ts = time.time()
+            ts = clock.unix_now()
             frame = self._synthesise_frame(rng, len(self._frames))
             with self._frames_lock:
                 self._frames.append(frame)
@@ -319,7 +331,10 @@ class MockFrameProducer(BaseCamera, BaseDataProducer):
             self.record({"frame_index": len(self._frames) - 1}, ts=ts)
             if self._qt_image_adapter is not None:
                 self._qt_image_adapter.emit_frame(frame)
-            self._stop_event.wait(self.frame_interval_s)
+            # Absolute deadlines keep the mean rate at frame_interval_ms despite
+            # coarse OS sleep granularity.
+            next_frame += self.frame_interval_s
+            self._stop_event.wait(max(0.0, next_frame - time.perf_counter()))
 
     # --- live preview contract (BaseCamera abstract methods) ------------
     def snap(self) -> np.ndarray:
@@ -393,7 +408,47 @@ class MockFrameProducer(BaseCamera, BaseDataProducer):
     @property
     def calibration(self) -> Dict[str, Any]:
         return {
+            **super().calibration,
             "width": self.width,
             "height": self.height,
             "frame_interval_ms": int(self.frame_interval_s * 1000),
         }
+
+
+# ---------------------------------------------------------------------------
+# Mock frame-TTL counter
+# ---------------------------------------------------------------------------
+
+
+@DeviceRegistry.register("mock_ttl_counter")
+class MockTtlCounter(Nidaq):
+    """NI counter stand-in: ``pulses_per_frame`` edges per frame ``camera`` records.
+
+    YAML registration via ``type: mock_ttl_counter``::
+
+        ttl:
+          type: mock_ttl_counter
+          camera: camera
+          pulses_per_frame: 2
+    """
+
+    def __init__(self, cfg: Optional[Dict[str, Any]] = None, **kwargs: Any) -> None:
+        cfg = dict(cfg or {}, development_mode=True)
+        super().__init__(cfg, **kwargs)
+        self.pulses_per_frame = int(self.cfg.get("pulses_per_frame", 2))
+        self._edges = 0
+        self._camera: Any = None
+
+    def arm(self, config: "ExperimentConfig") -> None:
+        if self._camera is not None:
+            self._camera.signals.data.disconnect(self._count_frame)
+        self._camera = config.hardware.devices[self.cfg["camera"]]
+        self._edges = 0
+        self._camera.signals.data.connect(self._count_frame)
+        super().arm(config)
+
+    def _count_frame(self, *_args: Any) -> None:
+        self._edges += self.pulses_per_frame
+
+    def _read_count(self) -> int:
+        return self._edges
