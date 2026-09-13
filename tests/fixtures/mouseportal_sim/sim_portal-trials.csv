@@ -1,0 +1,3 @@
+block,block_name,trial,condition,transform,transform_params,start_timestamp,end_timestamp,duration,distance,end_rule,n_frames,n_dropped,mean_velocity,mean_effective_velocity
+1,A,1,normal,identity,{},1789336774.8971066,1789336776.8971066,2.0166666666666644,29.412216409977123,duration,120,0,14.706108204988565,14.706108204988565
+1,A,2,gain_2x,gain,"{""gain"": 2.0}",1789336777.8971066,1789336779.9137733,2.0166666666666644,38.69666377602552,duration,121,0,9.769566993142073,19.539133986284146

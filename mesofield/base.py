@@ -867,7 +867,8 @@ class Procedure:
         producers: list[ProducerEntry] = []
         for device_id, device in self.config.hardware.devices.items():
             output_path = getattr(device, "output_path", None)
-            if not output_path:
+            # A stimulus device disabled for this task wrote nothing.
+            if not output_path or getattr(device, "enabled", True) is False:
                 continue
             sidecars_method = getattr(device, "sidecars", None)
             sidecar_list = sidecars_method() if callable(sidecars_method) else []

@@ -25,6 +25,8 @@ import pandas as pd
 from mesokit_schema import AcquisitionManifest, ProducerEntry
 from hdmf.common import DynamicTable
 from pynwb import NWBHDF5IO, NWBFile, TimeSeries
+from pynwb.behavior import Position, SpatialSeries
+from pynwb.epoch import TimeIntervals
 from pynwb.file import Subject
 from pynwb.image import ImageSeries
 from pynwb.misc import AnnotationSeries
@@ -198,7 +200,7 @@ def check(target: str | Path) -> Report:
                 f"{producer.device_id}: no NWB mapping for {key}; add a row to "
                 "mesofield.data.nwb.MAPPING"
             )
-        for rel in (producer.output_path, producer.metadata_path):
+        for rel in (producer.output_path, producer.metadata_path, *(s.path for s in producer.sidecars)):
             if rel is None:
                 continue
             if not session.path(rel).is_file():
@@ -241,8 +243,10 @@ def check(target: str | Path) -> Report:
         elif producer.file_type == "csv" and _rows(session, producer).empty:
             report.advisory.append(f"{producer.device_id}: recorded no samples")
 
-    if not session.parameters().get("species"):
-        report.advisory.append("species is not set for the subject (required by DANDI)")
+    params = session.parameters()
+    for key, label in (("species", "species"), ("DOB", "date of birth (DOB)")):
+        if not params.get(key):
+            report.advisory.append(f"{label} is not set for the subject (required by DANDI)")
     return report
 
 
@@ -288,12 +292,13 @@ class _Builder:
     def name(self, producer: ProducerEntry, row: Mapping) -> str:
         return row.name.format(name=producer.calibration.get("name") or producer.device_id)
 
+    def module(self, name: str, description: str):
+        if name not in self.nwb.processing:
+            self.nwb.create_processing_module(name, description)
+        return self.nwb.processing[name]
+
     def timing_series(self, series: TimeSeries) -> None:
-        if "timing" not in self.nwb.processing:
-            self.nwb.create_processing_module(
-                "timing", "Raw clock comparisons between devices and the host."
-            )
-        self.nwb.processing["timing"].add(series)
+        self.module("timing", "Raw clock comparisons between devices and the host.").add(series)
 
     def drift_series(
         self, name: str, t_host: np.ndarray, delta: np.ndarray, description: str,
@@ -526,6 +531,103 @@ def _add_ttl_edges(b: _Builder, counter: ProducerEntry, row: Mapping) -> None:
     ))
 
 
+def _mouseportal_offset(b: _Builder, portal: ProducerEntry, samples: pd.DataFrame, anchor: dict) -> float:
+    """Seconds to subtract from MousePortal's clock to reach the host clock.
+
+    Joined on ``treadmill_device_us``: MousePortal had a treadmill sample
+    ``treadmill_age`` before the frame that logged it, and the host recorded when
+    it read that sample. With nothing to join, MousePortal's own anchor stands.
+    """
+    join = b.session.timing["streams"][portal.device_id]["join"]
+    treadmill = b.session.producer(join["stream"])
+    host = (
+        _rows(b.session, treadmill)[["device_us", "timestamp"]].rename(columns={"timestamp": "host_s"})
+        if treadmill is not None else pd.DataFrame(columns=["device_us", "host_s"])
+    )
+    matched = (
+        samples.dropna(subset=[join["column"]])
+        .merge(host.astype(float), left_on=join["column"], right_on="device_us")
+        .sort_values("treadmill_age").drop_duplicates(join["column"]).sort_values("host_s")
+    )
+    if len(matched) < 2:
+        b.advisories.append(
+            f"{portal.device_id}: no treadmill samples to join on; placed on MousePortal's "
+            f"own clock anchor (residual {anchor['anchor_residual'] * 1e3:.1f} ms)"
+        )
+        return 0.0
+    delta = (matched["timestamp"] - matched["treadmill_age"] - matched["host_s"]).to_numpy()
+    b.drift_series(
+        f"{portal.device_id}_clock_delta", matched["host_s"].to_numpy(), delta,
+        "MousePortal clock (frame start minus treadmill sample age) minus host clock "
+        "(treadmill sample read), joined on treadmill_device_us; includes UDP forwarding latency.",
+    )
+    return float(np.median(delta))
+
+
+def _add_mouseportal(b: _Builder, portal: ProducerEntry, row: Mapping) -> None:
+    samples = _rows(b.session, portal)
+    if samples.empty:
+        return
+    doc = json.loads(b.session.path(portal.metadata_path).read_text(encoding="utf-8"))
+    files = {s.role: b.session.path(s.path) for s in portal.sidecars}
+    offset = _mouseportal_offset(b, portal, samples, doc["clock"])
+    shown = samples["flip_timestamp"].fillna(samples["timestamp"]).to_numpy() - offset - b.t0
+
+    behavior = b.module("behavior", "Behavior recorded by stimulus devices.")
+    position = SpatialSeries(
+        name=f"{row.name}_position", data=samples["position"].to_numpy(), unit=row.unit,
+        reference_frame="Distance along the MousePortal corridor from its start.",
+        timestamps=shown,
+        description="Timestamps: exposure, when each frame was presented (buffer flip).",
+    )
+    behavior.add(Position(spatial_series=position))
+    for column in ("velocity", "effective_velocity"):
+        behavior.add(TimeSeries(
+            name=f"{row.name}_{column}", data=samples[column].to_numpy(), unit=f"{row.unit}/s",
+            timestamps=position, description=doc["columns"]["samples"][column][1],
+        ))
+
+    trials = pd.read_csv(files["trials"])
+    if not trials.empty:
+        columns = [c for c in trials.columns if c not in ("start_timestamp", "end_timestamp", "duration")]
+        text = trials[columns].select_dtypes("object").columns
+        trials[text] = trials[text].fillna("")
+        for column in columns:
+            b.nwb.add_trial_column(name=column, description=doc["columns"]["trials"][column][1])
+        for record in trials.to_dict("records"):
+            b.nwb.add_trial(
+                start_time=record["start_timestamp"] - offset - b.t0,
+                stop_time=record["end_timestamp"] - offset - b.t0,
+                **{c: record[c] for c in columns},
+            )
+
+    events = pd.read_csv(files["events"])
+    if events.empty:
+        return
+    events["shown"] = events["flip_timestamp"].fillna(events["timestamp"]) - offset - b.t0
+    b.nwb.add_acquisition(AnnotationSeries(
+        name=f"{portal.device_id}_events", data=events["event"].astype(str).tolist(),
+        timestamps=events["shown"].to_numpy(),
+        description="MousePortal event tokens. Timestamps: presentation when the event was visible, else frame start.",
+    ))
+    itis = TimeIntervals(
+        name="inter_trial_intervals",
+        description="MousePortal inter-trial intervals: ITI_START to the next TRIAL_START, or the last frame.",
+    )
+    itis.add_column("block", "Block index of the trial the interval follows.")
+    itis.add_column("trial", "Trial index, within its block, of the trial the interval follows.")
+    itis.add_column("iti_target", "Drawn inter-trial interval length (s).")
+    trial_starts = events.loc[events["event"] == "TRIAL_START", "shown"].to_numpy()
+    for rec in events[events["event"] == "ITI_START"].itertuples():
+        later = trial_starts[trial_starts > rec.shown]
+        itis.add_interval(
+            start_time=rec.shown, stop_time=later[0] if len(later) else shown[-1],
+            block=int(rec.block), trial=int(rec.trial), iti_target=float(rec.value),
+        )
+    if len(itis):
+        b.nwb.add_time_intervals(itis)
+
+
 #: (device_type, data_type) -> where the stream goes. A stream that does not fit
 #: is a reviewed change to this table, never a per-session override.
 MAPPING: dict[tuple[str, str], Mapping] = {
@@ -534,4 +636,5 @@ MAPPING: dict[tuple[str, str], Mapping] = {
     ("encoder", "treadmill"): Mapping(Regime.IRREGULAR, "acquisition", "treadmill", "m/s", 1e-3, _add_treadmill),
     ("encoder", "samples"): Mapping(Regime.IRREGULAR, "acquisition", "{name}", "counts", 1.0, _add_samples),
     ("nidaq", "ttl_edges"): Mapping(Regime.IRREGULAR, "acquisition", "{name}_edge_count", "edges", 1.0, _add_ttl_edges),
+    ("stimulus", "corridor"): Mapping(Regime.INTERVAL, "trials", "corridor", "corridor units", 1.0, _add_mouseportal),
 }

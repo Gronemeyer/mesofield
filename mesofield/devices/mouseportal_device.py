@@ -31,6 +31,7 @@ import sys
 from typing import Any, Callable, ClassVar, Dict, List, Optional
 
 from mesofield import DeviceRegistry
+from mesofield.clock import TimestampKind
 from mesofield.devices.stimulus_base import SubprocessStimulusDevice
 
 
@@ -76,6 +77,7 @@ class MousePortalDevice(SubprocessStimulusDevice):
         self.tail_seconds: float = float(cfg.get("tail_seconds", 5.0))
 
         self._cfg_path: Optional[str] = None
+        self._stem: Optional[str] = None
         self.output_path: Optional[str] = None
         self.metadata_path: Optional[str] = None
         self._sock: Optional[socket.socket] = None
@@ -100,16 +102,20 @@ class MousePortalDevice(SubprocessStimulusDevice):
     def prepare(self, config) -> None:
         """Generate the MousePortal cfg.json and wire treadmill forwarding.
 
-        The output CSV path is the ExperimentConfig-authoritative path:
-        ``DataManager.setup`` assigns ``self.output_path`` from ``DataPaths``
-        before arm.  We fall back to ``config.make_path`` only for standalone
-        use (no DataManager).  MousePortal is handed this exact file path and
-        writes only there -- it never constructs a BIDS directory layout.
+        MousePortal writes four files off one stem: ``<stem>-samples.csv`` (this
+        device's ``output_path``), ``<stem>-timing.json`` (``metadata_path``, its
+        clock anchor and column docs), and ``<stem>-events.csv`` /
+        ``<stem>-trials.csv`` (:meth:`sidecars`). The stem is the path
+        ``DataManager.setup`` assigned, minus ``.csv``; standalone use falls back
+        to ``config.make_path``.
         """
         if not self.output_path:
             self.output_path = config.make_path(
                 self.device_id, self.file_type, self.bids_type, create_dir=True
             )
+        self._stem = self.output_path.removesuffix(".csv").removesuffix("-samples")
+        self.output_path = f"{self._stem}-samples.csv"
+        self.metadata_path = f"{self._stem}-timing.json"
         out_dir = os.path.dirname(self.output_path)
         os.makedirs(out_dir, exist_ok=True)
 
@@ -310,7 +316,7 @@ class MousePortalDevice(SubprocessStimulusDevice):
             "subject": str(config.subject),
             "session": str(config.session),
             "task": str(config.task),
-            "output_path": self.output_path,
+            "output_path": self._stem,
         }
         return portal
 
@@ -347,6 +353,25 @@ class MousePortalDevice(SubprocessStimulusDevice):
                 trial_seconds = float(dur) if dur is not None else global_dur
                 total += trial_seconds + iti
         return total
+
+    def sidecars(self) -> list:
+        if self._stem is None:
+            return []
+        return [
+            {"path": f"{self._stem}-events.csv", "role": "events"},
+            {"path": f"{self._stem}-trials.csv", "role": "trials"},
+        ]
+
+    def timing_metadata(self) -> Dict[str, Any]:
+        """MousePortal stamps frames on its own process's clock anchor; the
+        treadmill's ``device_us``, logged on every frame, is the join key.
+        """
+        treadmill = self._treadmill.device_id if self._treadmill is not None else self.treadmill_id
+        return {
+            "timestamp_kind": TimestampKind.EXPOSURE.value,
+            "clock": "wall_unix_s",
+            "join": {"column": "treadmill_device_us", "stream": treadmill},
+        }
 
     # -- introspection (extend base) -----------------------------------
     def status(self) -> Dict[str, Any]:
