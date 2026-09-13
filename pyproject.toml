@@ -94,6 +94,7 @@ docs = [
 
 [project.scripts]
 mesofield = "mesofield.cli:cli"
+mesofield-migrate = "mesofield.migrate.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Gronemeyer/mesofield/"

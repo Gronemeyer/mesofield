@@ -170,7 +170,7 @@ def _load(target: str | Path, report: Report) -> Optional[_Session]:
     except ValueError as exc:
         report.fatal.append(f"unreadable manifest {path}: {exc}")
         return None
-    migrate = f"convert it with `{contract.MIGRATE_COMMAND} {path.parent}`"
+    migrate = f"convert it with `{contract.MIGRATE_COMMAND} {path} --assume-tz <zone>`"
     if manifest.schema_version not in contract.ACCEPTED_SCHEMA_VERSIONS:
         report.fatal.append(
             f"schema_version {manifest.schema_version} is not one of "
