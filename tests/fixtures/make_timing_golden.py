@@ -57,7 +57,7 @@ treadmill:
 EXPERIMENT = {
     "Configuration": {"experimenter": "golden", "protocol": "TIMING_GOLDEN", "duration": 10},
     "Subjects": {"GOLD": {
-        "session": "01", "task": "timing", "sex": "U", "species": "Mus musculus",
+        "session": "01", "task": "timing", "sex": "U", "species": "Mus musculus", "DOB": "2024-01-01",
     }},
 }
 
