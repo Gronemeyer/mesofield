@@ -134,10 +134,12 @@ def _frames(session: _Session, camera: ProducerEntry) -> tuple[list[dict], list[
 def _receipt_unix(session: _Session, camera: ProducerEntry, records: list[dict]) -> np.ndarray:
     """Unix time each frame was received by software."""
     basis = camera.time_basis
-    if basis.clock_source == "monotonic_s":
-        anchor = session.timing["clock_anchor"]
-        perf = np.array([rec["device_ts"] for rec in records], dtype=np.float64)
-        return anchor["unix_s"] + (perf - anchor["perf_counter_s"])
+    if "device_ts" in records[0]:  # self-driven capture loop
+        stamps = np.array([rec["device_ts"] for rec in records], dtype=np.float64)
+        if basis.clock_source == "monotonic_s":
+            anchor = session.timing["clock_anchor"]
+            return anchor["unix_s"] + (stamps - anchor["perf_counter_s"])
+        return stamps + basis.known_offset_s
     stamps = [rec.get("camera_metadata", rec)["TimeReceivedByCore"] for rec in records]
     ns = pd.to_datetime(stamps, utc=True).as_unit("ns").asi8
     return ns / 1e9 + basis.known_offset_s
@@ -440,6 +442,14 @@ def _add_camera(b: _Builder, camera: ProducerEntry, row: Mapping) -> None:
         return
     name = b.name(camera, row)
     receipt = _receipt_unix(b.session, camera, records)
+    backend_ms = np.array([rec.get("backend_ms", np.nan) for rec in records], dtype=np.float64)
+    if len(records) > 1 and np.all(np.isfinite(backend_ms)) and np.all(np.diff(backend_ms) > 0):
+        b.drift_series(
+            f"{name}_backend_clock_delta", receipt,
+            (backend_ms - backend_ms[0]) / 1e3 - (receipt - receipt[0]),
+            "Capture backend clock (CAP_PROP_POS_MSEC) minus host clock (grab return, "
+            "receipt), relative to the first frame.",
+        )
     counter = next((c for cam, c in b.session.ttl_cameras() if cam.device_id == camera.device_id), None)
     kind, timestamps = TimestampKind.RECEIPT, receipt
     if counter is not None:

@@ -117,11 +117,15 @@ def _load_frame_timestamps(meta_path: Path) -> List[float]:
     - ``OMEWriter`` (OME-TIFF) and ``CV2Writer`` MDA-mode emit
       ``{"p0": [...]}`` keyed by position.
     - ``CV2Writer.finish`` (direct capture-loop mode used by ``OpenCVCamera``)
-      wraps the same payload under ``{"frame_metadatas": {"p0": [...]}}``.
+      lists ``{"frames": [{"index", "device_ts"}, ...]}``; ``device_ts`` is
+      Unix seconds.
     - A bare ``[{...}, ...]`` list is also tolerated.
     """
     with meta_path.open("r", encoding="utf-8") as fh:
         records = json.load(fh)
+
+    if isinstance(records, dict) and "frames" in records:
+        return [float(frame["device_ts"]) for frame in records["frames"]]
 
     # Unwrap CV2Writer.finish's outer envelope.
     if isinstance(records, dict) and "frame_metadatas" in records:

@@ -23,7 +23,7 @@ from mesofield.data.codecs import (
     default_cv_backend,
     default_cap_fourcc,
 )
-from mesofield import DeviceRegistry
+from mesofield import DeviceRegistry, clock
 
 
 @DeviceRegistry.register("camera")
@@ -445,8 +445,8 @@ class OpenCVCamera(BaseCamera, QThread):
     file_type: ClassVar[str] = "mp4"
     bids_type: ClassVar[Optional[str]] = "beh"
     data_type: ClassVar[str] = "video"
-    # Frame device_ts is time.perf_counter() at cap.read() return.
-    clock_source: ClassVar[str] = "monotonic_s"
+    # Frame device_ts is clock.unix_now() between cap.grab() and cap.retrieve().
+    clock_source: ClassVar[str] = "wall_unix_s"
 
     def __init__(self, cfg: Dict[str, Any]):
         QThread.__init__(self)
@@ -491,7 +491,9 @@ class OpenCVCamera(BaseCamera, QThread):
         # Capture loop state.
         self._capture: Optional[Any] = None  # cv2.VideoCapture
         self._frame_index: int = 0
-        self._frame_timestamps: list[tuple[int, float]] = []  # (idx, perf_counter)
+        self._frame_timestamps: list[tuple[int, float, float]] = []  # (idx, unix_s, backend_ms)
+        # Median cap.retrieve() (decode) time, measured while warming up.
+        self.decode_latency_s: Optional[float] = None
         self._stop = False
         # Expected recording length in frames (0 = unknown); set by set_writer.
         self._expected_frames: int = 0
@@ -547,15 +549,23 @@ class OpenCVCamera(BaseCamera, QThread):
         cap_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         if cap_fps > 0 and not self.cfg.get("fps") and "fps" not in self.properties:
             self.sampling_rate = cap_fps
-        # Warm up: some cameras need a few attempts before the first frame.
-        got_frame = False
+        # Warm up: some cameras need a few attempts before the first frame. Time
+        # retrieve() on a few frames too -- frame timestamps are taken before it.
+        decode: list[float] = []
         for _ in range(30):
-            ok, frame = cap.read()
-            if ok and frame is not None:
-                got_frame = True
+            if len(decode) == 5:
                 break
-            time.sleep(0.05)
+            if not cap.grab():
+                time.sleep(0.05)
+                continue
+            start = time.perf_counter()
+            ok, frame = cap.retrieve()
+            if ok and frame is not None:
+                decode.append(time.perf_counter() - start)
         cap.release()
+        got_frame = bool(decode)
+        if got_frame:
+            self.decode_latency_s = float(np.median(decode))
         if not got_frame:
             self.logger.error(
                 f"OpenCV camera index={self.device_index} opened "
@@ -715,8 +725,13 @@ class OpenCVCamera(BaseCamera, QThread):
         """Return the most recent frame index/timestamp pair, or ``None``."""
         if not self._frame_timestamps:
             return None
-        idx, ts = self._frame_timestamps[-1]
+        idx, ts, _backend_ms = self._frame_timestamps[-1]
         return {"frame_index": idx, "device_ts": ts}
+
+    def timing_metadata(self) -> Dict[str, Any]:
+        meta = super().timing_metadata()
+        meta["decode_latency_s"] = self.decode_latency_s
+        return meta
 
     def save_data(self, path: Optional[str] = None) -> None:
         """No-op: the MP4 and its ``_frame_metadata.json`` sidecar are written
@@ -731,7 +746,8 @@ class OpenCVCamera(BaseCamera, QThread):
             "started": self._started.isoformat() if self._started else None,
             "stopped": self._stopped.isoformat() if self._stopped else None,
             "frames": [
-                {"index": i, "device_ts": ts} for i, ts in self._frame_timestamps
+                {"index": i, "device_ts": ts, "backend_ms": ms}
+                for i, ts, ms in self._frame_timestamps
             ],
         }
 
@@ -786,7 +802,10 @@ class OpenCVCamera(BaseCamera, QThread):
             while not self.isInterruptionRequested() and not self._stop:
                 if stop_at_expected and self._frame_index >= self._expected_frames:
                     break
-                ok, frame = cap.read()
+                # Stamp once the frame has arrived and before it is decoded.
+                grabbed = cap.grab()
+                ts = clock.unix_now()
+                ok, frame = cap.retrieve() if grabbed else (False, None)
                 if not ok or frame is None:
                     consecutive_failures += 1
                     if consecutive_failures >= 100 and not warned_no_frames:
@@ -802,10 +821,9 @@ class OpenCVCamera(BaseCamera, QThread):
                     continue
                 consecutive_failures = 0
 
-                ts = time.perf_counter()
                 idx = self._frame_index
                 self._frame_index += 1
-                self._frame_timestamps.append((idx, ts))
+                self._frame_timestamps.append((idx, ts, cap.get(cv2.CAP_PROP_POS_MSEC)))
 
                 # Write to disk via the shared CV2Writer
                 if writer is not None:
