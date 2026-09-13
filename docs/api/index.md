@@ -33,11 +33,11 @@ The `ExperimentConfig` registry and the lightweight psygnal-based event bus.
 Concrete hardware adapters: cameras, DAQs, encoders, treadmills, PsychoPy.
 :::
 
-:::{grid-item-card} `data` & `datakit`
+:::{grid-item-card} `data`
 :link: mesofield.data
 :link-type: doc
 
-Writers, batch managers, and the post-acquisition data exploration toolkit.
+Writers and batch managers.
 :::
 
 :::{grid-item-card} `gui`
@@ -61,7 +61,6 @@ mesofield.hardware
 mesofield.engines
 mesofield.devices
 mesofield.data
-mesofield.datakit
 mesofield.processing
 mesofield.processors
 mesofield.scaffold

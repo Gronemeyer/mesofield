@@ -29,9 +29,7 @@ falling back to the legacy single ``psychopy_filename`` when no map is present.
 ``prepare()`` reads ``psychopy_path`` / ``psychopy_parameters`` and is unaware of
 this resolution. Parameters are handed to the script as a base64 JSON argv
 token so the PsychoPy interpreter needs only the stdlib to decode them (no
-``mesofield`` import). The matching offline parser is registered under the
-``psychopy`` tag in :mod:`mesofield.datakit.sources` and bound here as
-``PsychoPyDevice.Parser`` for the documented dispatch convention.
+``mesofield`` import).
 """
 
 from __future__ import annotations
@@ -193,13 +191,3 @@ class PsychoPyDevice(SubprocessStimulusDevice):
             return QApplication.instance()
         except Exception:
             return None
-
-
-# Manifest-driven dispatch: SOURCE_REGISTRY["psychopy"] resolves to the parser
-# in mesofield.datakit.sources.behavior.psychopy. Bind it here too for the
-# documented PsychoPyDevice.Parser convention (encoder/treadmill do the same),
-# so producer and offline parser are reachable from one place. Imported at the
-# bottom to keep device construction independent of import order.
-from mesofield.datakit.sources.behavior.psychopy import Psychopy  # noqa: E402
-
-PsychoPyDevice.Parser = Psychopy

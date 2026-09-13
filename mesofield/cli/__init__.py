@@ -6,7 +6,6 @@ the top level, plus four command groups:
 \b
     mesofield launch | init | playback | viewer   acquisition workflow
     mesofield rig ...        manage canonical hardware.yaml rigs
-    mesofield datakit ...    build / explore / profile / inspect datasets
     mesofield process ...    batch-process & convert recorded data
     mesofield tools ...      setup, export, and diagnostic utilities
 
@@ -24,7 +23,6 @@ os.environ.setdefault("PYDEVD_DISABLE_FILE_VALIDATION", "1")
 
 from ._richhelp import RichGroup
 from .acquire import init, launch, playback, viewer
-from .datakit import datakit
 from .process import process
 from .rig import rig
 from .tools import tools
@@ -48,7 +46,6 @@ cli.add_command(viewer)
 
 # --- Command groups ---
 cli.add_command(rig)
-cli.add_command(datakit)
 cli.add_command(process)
 cli.add_command(tools)
 

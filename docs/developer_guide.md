@@ -276,14 +276,9 @@ The store lives at the platform-default config location (resolved by
 
 ## Downstream extension points
 
-Acquisition is only the first layer in the package. Two more are worth
+Acquisition is only the first layer in the package. One more is worth
 knowing when you add a device:
 
-- **Parsers** — `mesofield.datakit.sources.register.TimeseriesSource`.
-  Subclass it, set `tag` and `patterns`, implement `build_timeseries`,
-  and bind it to your producer as `MyDevice.Parser = _MyParser` so
-  manifest-driven dispatch finds it. Without a parser your device writes
-  files that ingest can't read back.
 - **Processors** — `mesofield.processing.ProcessorRunner`, for any
   file-to-file stage between acquisition and ingest (DLC, mesomap, lab
   pipelines). Set `tool_name` / `tool_version` and implement

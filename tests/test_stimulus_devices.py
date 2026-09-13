@@ -240,17 +240,11 @@ def test_crashed_parent_still_reaps_grandchild():
 # ---------------------------------------------------------------------------
 
 
-def test_psychopy_is_subclass_with_canonical_parser():
+def test_psychopy_is_registered_subclass():
     from mesofield.devices.psychopy_device import PsychoPyDevice
-    from mesofield.datakit.sources.behavior.psychopy import Psychopy
-    from mesofield.datakit.sources import SOURCE_REGISTRY
     from mesofield import DeviceRegistry
 
     assert issubclass(PsychoPyDevice, SubprocessStimulusDevice)
-    # The .Parser convention and the source registry resolve to the SAME class
-    # (no stale duplicate).
-    assert PsychoPyDevice.Parser is Psychopy
-    assert SOURCE_REGISTRY["psychopy"] is Psychopy
     assert DeviceRegistry.get_class("psychopy") is PsychoPyDevice
 
 

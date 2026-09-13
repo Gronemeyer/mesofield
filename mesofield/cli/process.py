@@ -8,7 +8,9 @@ retrofitting.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import click
 
@@ -21,39 +23,41 @@ def process():
 
 
 # ---------------------------------------------------------------------------
-# Datakit-based meso tiff discovery helpers
+# Meso tiff discovery helpers
 # ---------------------------------------------------------------------------
+
+_BIDS_TOKEN = re.compile(r"(sub|ses|task)-([A-Za-z0-9]+)", re.IGNORECASE)
+_MESO_METADATA_PATTERNS = (
+    "**/*_mesoscope.ome.tiff_frame_metadata.json",
+    "**/*_meso.ome.tiff_frame_metadata.json",
+)
 
 
 def _discover_meso_entries(experiment_dir, subject_filter=None):
-    """Return ManifestEntry objects for mesoscope tiff files.
+    """Return one entry per mesoscope tiff, found via its frame-metadata sidecar.
 
-    Uses datakit's ``discover_manifest`` to scan the BIDS hierarchy,
-    filters for ``meso_metadata`` entries (the JSON sidecars), then
-    rewrites each entry's path to point at the tiff itself.
+    Scans ``data/`` and ``processed/``. Each entry has ``subject``, ``session``
+    (``ses-XX``), ``task`` (``task-XX``) and the tiff ``path`` relative to the
+    experiment root.
     """
-    from mesofield.datakit.discover import discover_manifest
-    from mesofield.datakit.datamodel import ManifestEntry
-
-    manifest = discover_manifest(Path(experiment_dir))
-    tiff_entries = []
-    for entry in manifest.entries:
-        if entry.tag != "meso_metadata":
-            continue
-        if subject_filter and entry.subject != subject_filter:
-            continue
-        # Derive the tiff path from the metadata sidecar path:
-        #   ...mesoscope.ome.tiff_frame_metadata.json  →  ...mesoscope.ome.tiff
-        tiff_path = entry.path.replace("_frame_metadata.json", "")
-        tiff_entries.append(ManifestEntry(
-            tag="meso_tiff",
-            path=tiff_path,
-            origin=entry.origin,
-            subject=entry.subject,
-            session=entry.session,
-            task=entry.task,
-        ))
-    return tiff_entries
+    root = Path(experiment_dir).resolve()
+    entries = []
+    for pattern in _MESO_METADATA_PATTERNS:
+        for origin in ("processed", "data"):
+            for sidecar in (root / origin).glob(pattern):
+                rel = sidecar.relative_to(root).as_posix()
+                tokens = {}
+                for label, value in _BIDS_TOKEN.findall(rel):
+                    tokens.setdefault(label.lower(), value)
+                if subject_filter and tokens.get("sub") != subject_filter:
+                    continue
+                entries.append(SimpleNamespace(
+                    path=rel.replace("_frame_metadata.json", ""),
+                    subject=tokens.get("sub"),
+                    session=f"ses-{tokens['ses']}" if "ses" in tokens else None,
+                    task=f"task-{tokens['task']}" if "task" in tokens else "task-session",
+                ))
+    return sorted(entries, key=lambda e: e.path)
 
 
 def _discover_meso_tiffs(experiment_dir, subject_filter=None):
@@ -76,7 +80,7 @@ def _discover_meso_tiffs(experiment_dir, subject_filter=None):
 def trace_meso(path, dir, sub):
     """Compute mean fluorescence traces from mesoscope OME-TIFF stacks.
 
-    Uses datakit discovery to find mesoscope tiffs in a BIDS hierarchy,
+    Finds mesoscope tiffs in a BIDS hierarchy,
     or accepts a single --path for quick one-off analysis.
     """
     import pandas as pd
@@ -125,7 +129,7 @@ def trace_meso(path, dir, sub):
 def montage_meso(dir, sub, frame, rotate, ses_filter):
     """Extract a single frame from each session's widefield tiff and save a per-subject montage.
 
-    Uses datakit to discover mesoscope tiffs in the BIDS hierarchy.
+    Discovers mesoscope tiffs in the BIDS hierarchy.
     Each task within a session becomes its own row.  Columns are sessions,
     so the output image is a grid of (tasks x sessions) panels.
     """
@@ -135,7 +139,7 @@ def montage_meso(dir, sub, frame, rotate, ses_filter):
 
     from mesofield.data.tiffio import memmap_ome_stack
 
-    # --- Discover tiffs via datakit ---
+    # --- Discover tiffs ---
     entries = _discover_meso_entries(dir, sub)
     if not entries:
         click.secho("No mesoscope tiffs found.", fg="yellow")

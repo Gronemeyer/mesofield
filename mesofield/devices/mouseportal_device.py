@@ -17,13 +17,8 @@ before any camera acquires) this device subscribes to the treadmill's
 ``signals.data`` and forwards each ``{distance, speed, device_us}`` sample as a
 UDP datagram (``device_us,distance,speed``) to the MousePortal process, which
 runs in ``network`` input mode.  MousePortal logs the ``device_us`` of the
-latest sample on every frame, so its corridor data aligns offline to the camera
-timeline through the dataqueue affine fit (see
-``mesofield.datakit.sources.behavior.mouseportal``).
-
-The matching offline parser is registered separately under the ``mouseportal``
-tag in :mod:`mesofield.datakit.sources`; this module intentionally does **not**
-import datakit so device construction stays light.
+latest sample on every frame, the join key between its corridor data and the
+treadmill stream.
 """
 
 from __future__ import annotations
