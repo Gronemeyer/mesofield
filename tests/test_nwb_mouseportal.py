@@ -28,9 +28,6 @@ def _session_with_mouseportal(tmp_path: Path, joinable: bool = True) -> tuple[Pa
     root = Path(shutil.copytree(FIXTURES / "timing_golden", tmp_path / "golden"))
     session = next((root / "data").rglob("manifest.json")).parent
     manifest = json.loads((session / "manifest.json").read_text())
-    config_csv = session / manifest["extra"][contract.EXTRA_KEY]["session_files"]["configuration"]
-    with config_csv.open("a") as fh:
-        fh.write("DOB,2024-01-01\n")
     treadmill_entry = next(p for p in manifest["producers"] if p["device_id"] == "treadmill")
     treadmill = pd.read_csv(session / treadmill_entry["output_path"])
 
