@@ -160,6 +160,7 @@ After a run, your experiment directory looks like:
                     *_meso_frame_metadata.json
                 beh/
                     *_wheel.csv
+                    *_dataqueue.csv   # every device sample, in arrival order
 ```
 
 Each producer's `output.bids_type` in `hardware.yaml` decides its
@@ -168,6 +169,11 @@ directory. Filenames are
 `<timestamp>_sub-<id>_ses-<id>_task-<id>_<suffix>.<ext>`. If a
 `manifest.json` already exists, the new one is written with a timestamp
 prefix rather than overwriting.
+
+`*_dataqueue.csv` is streamed during the run rather than written at the end.
+It survives a hard kill (`taskkill /F`, a crash) up to its last flush, losing
+at most the final 100 rows or 500 ms. Ctrl-C and closing the window still
+finish the run normally and write everything else.
 
 The `manifest.json` is a typed `AcquisitionManifest` (from
 `mesokit-schema`) describing every producer, its output path, its

@@ -60,6 +60,11 @@ Cleanup is latched: whichever fires first — the primary device's
 `run_until_finished(timeout=None)` blocks until that happens, which is
 what the scaffolded `python procedure.py` entry point calls.
 
+If the interpreter exits mid-run (Ctrl-C, SIGTERM) an `atexit` hook runs the
+same cleanup, and closing the GUI window cleans up before hardware shuts
+down. Neither helps against a hard kill; the dataqueue streams to disk and
+loses at most its last 100 rows / 500 ms.
+
 ```python
 from mesofield.base import Procedure
 

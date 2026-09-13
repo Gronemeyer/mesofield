@@ -12,12 +12,13 @@ DataManager & DataSaver Workflow Overview
 """
 
 from dataclasses import dataclass, field
-from typing import Optional, List, Any, Dict, Iterable
+from typing import IO, Optional, List, Any, Dict, Iterable
 from logging import Logger
 
 import os
 import queue
 import csv
+import json
 import threading
 import time
 from datetime import datetime
@@ -42,7 +43,7 @@ class DataPacket:
 
 class DataQueue:
     """Thread-safe queue for data streaming between devices and consumers.
-    
+
     Registered DataProducer (the :class:`DataManager`) devices can push data packets to this queue,
     which can then be consumed by other parts of the system.
     """
@@ -83,12 +84,12 @@ class DataQueue:
 @dataclass
 class DataPaths:
     """Structured storage for all output paths used by the :class:`DataSaver`.
-    
+
     Relies on the :class:`ExperimentConfig` to generate paths based on the
     experiment's BIDS directory using the `make_path` method, which relies
     on HardwareDevices implementing a file_type, bids_type.
-    
-    These paths can then be passed to HardwareDevice.save_data(path)  
+
+    These paths can then be passed to HardwareDevice.save_data(path)
     """
     configuration: str
     notes: str
@@ -123,18 +124,18 @@ class DataPaths:
 @dataclass
 class DataSaver:
     """Helper class for saving experiment data to disk.
-    
+
     This class handles saving configuration, hardware data, notes, timestamps,
     and camera data to disk.
-    
+
     Takes paths generated from :class:`DataPaths` instance and calls `Device.save_data(path)`
     on all hardware devices that implement this method.
-    
+
     (NOTE: If a device does not implement `save_data`, it will be skipped.)
-    
+
     Takes an :class:`ExperimentConfig` to save configuration.
     """
-    
+
     cfg: ExperimentConfig
     paths: DataPaths = field(init=False)
     logger: Logger = field(default_factory=lambda: get_logger("DataSaver"))
@@ -202,70 +203,35 @@ class DataSaver:
         except Exception as e:
             self.logger.error(f"Error saving timestamps: {e}")
 
-    def save_queue(self, rows: list[list[Any]], path: str | None = None) -> None:
-        """Save queued data rows to CSV file specified in DataPaths or override path.
 
-        Rows are produced by ``DataManager._queue_writer_loop`` as
-        ``[queue_elapsed, packet_ts, device_ts, device_id, payload]``.
-        If any payload is a ``dict``, its keys are fanned out into
-        dedicated columns; the ``payload`` column then holds the
-        non-dict payloads only (blank when a row has dict columns).
-        """
-        if path is None:
-            path = self.paths.queue
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-
-            keys: list[str] = []
-            seen: set[str] = set()
-            for row in rows:
-                payload = row[4] if len(row) > 4 else None
-                if isinstance(payload, dict):
-                    for k in payload:
-                        if k not in seen:
-                            seen.add(k)
-                            keys.append(k)
-
-            base_cols = ["queue_elapsed", "packet_ts", "device_ts", "device_id"]
-            with open(path, "w", newline="") as csvfile:
-                writer = csv.writer(csvfile)
-                if keys:
-                    writer.writerow([*base_cols, "payload", *keys])
-                    for row in rows:
-                        elapsed, ts, dts, dev_id, payload = row[:5]
-                        if isinstance(payload, dict):
-                            writer.writerow(
-                                [elapsed, ts, dts, dev_id, "",
-                                 *(payload.get(k, "") for k in keys)]
-                            )
-                        else:
-                            writer.writerow(
-                                [elapsed, ts, dts, dev_id, payload,
-                                 *("" for _ in keys)]
-                            )
-                else:
-                    writer.writerow([*base_cols, "payload"])
-                    writer.writerows(rows)
-            self.logger.info(
-                f"Queue log {hyperlink(path, os.path.basename(path))} [saved]"
-            )
-        except Exception as e:
-            self.logger.error(f"Error saving queue log: {e}")
+QUEUE_COLUMNS = ("queue_elapsed", "packet_ts", "device_ts", "device_id", "payload")
 
 
 class DataManager:
-    """Wrapper providing :class:`DataSaver` and :class:`DataQueue`."""
+    """Wrapper providing :class:`DataSaver` and :class:`DataQueue`.
+
+    The queue logger streams ``dataqueue.csv`` as packets arrive and flushes
+    every :attr:`flush_rows` rows or :attr:`flush_interval_s` seconds, whichever
+    comes first. A hard kill (``taskkill /F``, a driver crash) loses at most
+    that tail.
+    """
+
+    flush_rows: int = 100
+    flush_interval_s: float = 0.5
+    queue_join_timeout_s: float = 5.0
 
     def __init__(self) -> None:
         self.save: DataSaver
         self.queue = DataQueue()
+        self.logger = get_logger("DataManager")
 
         self.devices: List[Any] = []
         self._registered_ids: set[str] = set()
-        
+
         self.queue_log_path: Optional[str] = None
-        self.queue_packets: list[list[Any]] = []
-        
+        self._queue_file: Optional[IO[str]] = None
+        self._payload_keys: list[str] = []
+
         self._queue_thread: Optional[threading.Thread] = None
         self._stop_queue: bool = False
 
@@ -302,21 +268,39 @@ class DataManager:
 
     # ------------------------------------------------------------------
     def start_queue_logger(self, path: str | None = None) -> None:
-        """Begin capturing :class:`DataQueue` contents."""
-        # determine log path, default to DataPaths.queue
+        """Begin streaming :class:`DataQueue` packets to ``dataqueue.csv``.
+
+        Dict payloads whose device declares them in ``dataqueue_payload_schema``
+        get one column per field; every other payload is written whole to the
+        ``payload`` column (dicts as JSON).
+        """
         if path is None and getattr(self, "save", None):
             path = self.save.paths.queue
         if path is None:
             return
 
         self.queue_log_path = path
-        # in-memory storage for log rows
-        self.queue_packets = []
         self._stop_queue = False
         # Drop any packets left over from a prior run in this session.
         self.queue.clear()
 
-        # start background thread to record queue packets
+        keys: dict[str, None] = {}
+        for dev in self.devices:
+            schema = getattr(dev, "dataqueue_payload_schema", None) or {}
+            if schema.get("payload_format") == "dict":
+                keys.update(dict.fromkeys(schema["payload_fields"]))
+        self._payload_keys = list(keys)
+
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self._queue_file = open(path, "w", newline="")
+        self._queue_writer = csv.writer(self._queue_file)
+        self._queue_writer.writerow([*QUEUE_COLUMNS, *self._payload_keys])
+        self._queue_file.flush()
+        self.logger.info(
+            f"Streaming {hyperlink(path, os.path.basename(path))}; a hard kill loses "
+            f"at most the last {self.flush_rows} rows / {self.flush_interval_s:g} s"
+        )
+
         self._queue_thread = threading.Thread(
             target=self._queue_writer_loop,
             daemon=True,
@@ -324,32 +308,50 @@ class DataManager:
         self._queue_thread.start()
 
     def stop_queue_logger(self) -> None:
-        """Stop the queue logging thread and flush data to disk."""
+        """Stop the queue logging thread and close ``dataqueue.csv``."""
         self._stop_queue = True
         if self._queue_thread:
-            self._queue_thread.join()
-
-        # save recorded packets via DataSaver
-        if self.save and self.queue_log_path:
-            # use the configured log path for writing
-            self.save.save_queue(self.queue_packets, self.queue_log_path)
+            self._queue_thread.join(timeout=self.queue_join_timeout_s)
+            if self._queue_thread.is_alive():
+                self.logger.error(
+                    f"Queue logger did not stop within {self.queue_join_timeout_s:g} s; "
+                    "closing dataqueue.csv with the rows already flushed."
+                )
+            self._queue_thread = None
+        if self._queue_file is not None:
+            self._queue_file.close()
+            self._queue_file = None
 
     def _queue_writer_loop(self) -> None:
-
+        pending = 0
+        last_flush = time.monotonic()
         while not self._stop_queue or not self.queue.empty():
             try:
                 pkt = self.queue.pop(timeout=0.1)
             except queue.Empty:
-                continue
+                pkt = None
+            if pkt is not None:
+                self._queue_writer.writerow(self._queue_row(pkt))
+                pending += 1
+            if pending and (
+                pending >= self.flush_rows
+                or time.monotonic() - last_flush >= self.flush_interval_s
+            ):
+                self._queue_file.flush()
+                pending = 0
+                last_flush = time.monotonic()
+        self._queue_file.flush()
 
-            now = time.perf_counter()  # Use monotonic time for consistency
-            row = [now, pkt.timestamp, pkt.device_ts, pkt.device_id, pkt.payload]
-            self.queue_packets.append(row)
-
-            # if self._stream and self._writer:
-            #     self._writer.writerow(row)
-            #     assert self._file is not None
-            #     self._file.flush()
+    def _queue_row(self, pkt: DataPacket) -> list[Any]:
+        now = time.perf_counter()  # Use monotonic time for consistency
+        base = [now, pkt.timestamp, pkt.device_ts, pkt.device_id]
+        payload = pkt.payload
+        blanks = [""] * len(self._payload_keys)
+        if isinstance(payload, dict):
+            if payload.keys() <= set(self._payload_keys):
+                return [*base, "", *(payload.get(k, "") for k in self._payload_keys)]
+            payload = json.dumps(payload, default=str)
+        return [*base, payload, *blanks]
 
     def register_hardware_device(self, device: Any) -> None:
         """Track a hardware device and connect its data stream to the queue.
@@ -422,4 +424,3 @@ class DataManager:
             return pd.DataFrame()
         idx = pd.MultiIndex.from_arrays([[subject], [session]], names=["Subject", "Session"])
         return pd.DataFrame(records, index=idx)
-

@@ -237,7 +237,9 @@ class MainWindow(QMainWindow):
         if hasattr(self, "console_widget"):
             self.console_widget.close()
 
-        # 2. shut down all hardware
+        # 2. finish an in-progress run so its data is saved, then release hardware
+        if self.procedure.is_running:
+            self.procedure.cleanup()
         try:
             self.procedure.config.hardware.shutdown()
         except Exception:

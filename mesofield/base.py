@@ -20,10 +20,12 @@ Lifecycle (subclass hooks shown in **bold**):
 8. ``save_data`` + cleanup
 """
 
+import atexit
 import importlib.util
 import inspect
 import json
 import os
+import signal
 import sys
 import threading
 import uuid
@@ -51,6 +53,10 @@ except Exception:  # pragma: no cover
     _MESOFIELD_VERSION = "0.0.0+unknown"
 from mesofield.hardware import HardwareManager
 from mesofield.utils._logger import get_logger, hyperlink
+
+
+def _exit_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
 
 
 def processor(*, camera: str, plot: bool = False, **plot_kwargs: Any):
@@ -588,6 +594,7 @@ class Procedure:
 
             # 5. Start everything
             self.start_time = datetime.now(timezone.utc)
+            self._install_exit_handlers()
             self.events.procedure_started.emit()
             self.hardware.start_all()
 
@@ -737,6 +744,22 @@ class Procedure:
             # event directly here keeps `run_until_finished` working in
             # headless contexts (tests, CLI smoke runs, batch scripts).
             self._finished_event.set()
+            atexit.unregister(self._cleanup_at_exit)
+
+    def _install_exit_handlers(self) -> None:
+        """Save the run if the interpreter exits while it is still recording.
+
+        Covers Ctrl-C and SIGTERM; closing the GUI window is handled by the
+        window. A hard kill (``taskkill /F``, a driver segfault) runs no Python
+        at all -- the dataqueue's periodic flush is what survives that.
+        """
+        atexit.register(self._cleanup_at_exit)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, _exit_on_signal)
+
+    def _cleanup_at_exit(self) -> None:
+        if self.is_running:
+            self.cleanup()
 
     # ------------------------------------------------------------------
     # Acquisition manifest (mesokit-schema contract)
