@@ -98,12 +98,17 @@ def parse_psychopy_exp_start(value: str) -> datetime:
     return pd.to_datetime(text).to_pydatetime()
 
 
-def psychopy_t0(frame: pd.DataFrame) -> datetime:
-    """Stimulus time zero of a PsychoPy CSV: ``expStart`` plus the first keypress RT."""
-    exp_start = parse_psychopy_exp_start(frame["expStart"].dropna().iloc[0])
+def psychopy_keypress_rt(frame: pd.DataFrame) -> float:
+    """Seconds from ``expStart`` to the start keypress (the first ``key_resp*.rt``)."""
     for col in frame.columns:
         if KEYPRESS_RT_COLUMN.match(str(col)):
             rt = pd.to_numeric(frame[col], errors="coerce").dropna()
             if len(rt):
-                return exp_start + pd.Timedelta(seconds=float(rt.iloc[0]))
+                return float(rt.iloc[0])
     raise ValueError("PsychoPy CSV has no key_resp*.rt value")
+
+
+def psychopy_t0(frame: pd.DataFrame) -> datetime:
+    """Stimulus time zero of a PsychoPy CSV: ``expStart`` plus the first keypress RT."""
+    exp_start = parse_psychopy_exp_start(frame["expStart"].dropna().iloc[0])
+    return exp_start + pd.Timedelta(seconds=psychopy_keypress_rt(frame))

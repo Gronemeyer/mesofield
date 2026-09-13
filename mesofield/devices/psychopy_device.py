@@ -40,6 +40,7 @@ import os
 from typing import Any, ClassVar, Dict, List, Optional
 
 from mesofield import DeviceRegistry
+from mesofield.clock import TimestampKind
 from mesofield.devices.stimulus_base import SubprocessStimulusDevice
 from mesofield.devices.subprocesses.psychopy import (
     force_foreground,
@@ -52,6 +53,11 @@ class PsychoPyDevice(SubprocessStimulusDevice):
     """Stimulus device that launches a PsychoPy script as a subprocess."""
 
     ready_token: ClassVar[str] = "PSYCHOPY_READY"
+    file_type: str = "csv"
+    bids_type: Optional[str] = "beh"
+    data_type: ClassVar[str] = "psychopy"
+    # Component times are seconds on PsychoPy's own clock since expStart.
+    clock_source: ClassVar[str] = "monotonic_s"
     launch_phase: ClassVar[str] = "start"
     default_device_id: ClassVar[str] = "psychopy"
     # The PSYCHOPY_READY handshake is mandatory (see module docstring).
@@ -86,10 +92,21 @@ class PsychoPyDevice(SubprocessStimulusDevice):
         ``config = types.SimpleNamespace(**json.loads(base64.b64decode(sys.argv[1])))``.
         """
         self._script = config.psychopy_path
-        params = config.psychopy_parameters
+        params = dict(config.psychopy_parameters)
+        # PsychoPy writes <save_path>.csv; save to the path DataManager assigned.
+        if self.output_path:
+            params["save_path"] = self.output_path.removesuffix(".csv")
+        elif "save_path" in params:
+            self.output_path = f"{params['save_path']}.csv"
         self._params_b64 = base64.b64encode(
             json.dumps(params).encode("utf-8")
         ).decode("ascii")
+
+    def timing_metadata(self) -> Dict[str, Any]:
+        """Component times count from PsychoPy's ``expStart`` wall-clock stamp; the
+        stimulus time zero is ``expStart + key_resp*.rt``.
+        """
+        return {"timestamp_kind": TimestampKind.EXPOSURE.value, "clock": "psychopy_expStart"}
 
     def preflight(self) -> Optional[str]:
         if not self._script or not os.path.isfile(self._script):

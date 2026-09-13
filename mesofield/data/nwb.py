@@ -33,7 +33,9 @@ from pynwb.misc import AnnotationSeries
 
 from mesofield.clock import TimestampKind
 from mesofield.data import contract
-from mesofield.data.conventions import edge_times_from_polls, partition_parameters
+from mesofield.data.conventions import (
+    edge_times_from_polls, partition_parameters, psychopy_keypress_rt, psychopy_t0,
+)
 from mesofield.utils.atomic import atomic_path
 
 try:
@@ -628,6 +630,53 @@ def _add_mouseportal(b: _Builder, portal: ProducerEntry, row: Mapping) -> None:
         b.nwb.add_time_intervals(itis)
 
 
+def _add_psychopy(b: _Builder, stimulus: ProducerEntry, row: Mapping) -> None:
+    """PsychoPy components presented after the start keypress, on the session timeline.
+
+    Component times count from ``expStart``; :func:`psychopy_t0` places the keypress.
+    A component with no ``.stopped`` ends at the next event logged in its row.
+    """
+    table = pd.read_csv(b.session.path(stimulus.output_path))
+    start_key = pd.Timestamp(psychopy_t0(table))
+    if start_key.tzinfo is None:
+        start_key = start_key.tz_localize(b.tz)
+    rt = psychopy_keypress_rt(table)
+    zero = start_key.timestamp() - b.t0 - rt
+
+    times = [c for c in table.columns if c.endswith((".started", ".stopped"))]
+    components = [c.removesuffix(".started") for c in times if c.endswith(".started")]
+    carried = [c for c in ("trials.thisN", "movie_file", "description") if c in table]
+    rows = []
+    for index, record in table.iterrows():
+        events = pd.to_numeric(record[times], errors="coerce").dropna().sort_values()
+        for name in components:
+            start = events.get(f"{name}.started")
+            if start is None or start < rt:
+                continue
+            stop = events.get(f"{name}.stopped")
+            if stop is None:
+                later = events[events > start]
+                stop = later.iloc[0] if len(later) else start
+            rows.append({
+                "start_time": zero + start, "stop_time": zero + stop,
+                "component": name, "row": int(index),
+                **{c: "" if pd.isna(record[c]) else str(record[c]) for c in carried},
+            })
+    if not rows:
+        return
+    intervals = TimeIntervals(
+        name=row.name,
+        description="PsychoPy components presented after the start keypress. Timestamps: exposure, PsychoPy flip times placed via expStart + key_resp.rt.",
+    )
+    intervals.add_column("component", "PsychoPy component name.")
+    intervals.add_column("row", "Row of the PsychoPy CSV the component was logged in.")
+    for column in carried:
+        intervals.add_column(column.replace(".", "_"), f"PsychoPy column {column!r} of that row.")
+    for record in sorted(rows, key=lambda r: r["start_time"]):
+        intervals.add_interval(**{k.replace(".", "_"): v for k, v in record.items()})
+    b.nwb.add_time_intervals(intervals)
+
+
 #: (device_type, data_type) -> where the stream goes. A stream that does not fit
 #: is a reviewed change to this table, never a per-session override.
 MAPPING: dict[tuple[str, str], Mapping] = {
@@ -637,4 +686,5 @@ MAPPING: dict[tuple[str, str], Mapping] = {
     ("encoder", "samples"): Mapping(Regime.IRREGULAR, "acquisition", "{name}", "counts", 1.0, _add_samples),
     ("nidaq", "ttl_edges"): Mapping(Regime.IRREGULAR, "acquisition", "{name}_edge_count", "edges", 1.0, _add_ttl_edges),
     ("stimulus", "corridor"): Mapping(Regime.INTERVAL, "trials", "corridor", "corridor units", 1.0, _add_mouseportal),
+    ("stimulus", "psychopy"): Mapping(Regime.INTERVAL, "intervals", "stimulus_presentations", "", 1.0, _add_psychopy),
 }
