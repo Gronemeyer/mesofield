@@ -119,6 +119,20 @@ def test_frames_land_on_the_counter_timeline(session, built):
         assert f.subject.species == "Mus musculus"
 
 
+def test_session_skeleton_and_daq_events(session, built):
+    with NWBHDF5IO(str(built), "r") as io:
+        f = io.read()
+        trigger = f.acquisition["ttl_start_trigger"]
+        assert len(trigger.timestamps) == 1
+        provenance = json.loads(f.scratch["provenance"].data)
+        assert provenance["trigger_to_first_edge_s"] == pytest.approx(-trigger.timestamps[0])
+        config = f.scratch["experiment_configuration"].to_dataframe()
+        assert dict(zip(config["parameter"], config["value"]))["species"] == "Mus musculus"
+        timing = f.processing["timing"]
+        assert (timing["dataqueue_latency"].data[:] >= 0).all()
+        assert (timing["ttl_read_duration"].data[:] >= 0).all()
+
+
 def test_built_file_has_no_nwbinspector_errors(built):
     from nwbinspector import Importance, inspect_nwbfile
 

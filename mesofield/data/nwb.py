@@ -23,9 +23,11 @@ from typing import Callable, NamedTuple, Optional
 import numpy as np
 import pandas as pd
 from mesokit_schema import AcquisitionManifest, ProducerEntry
+from hdmf.common import DynamicTable
 from pynwb import NWBHDF5IO, NWBFile, TimeSeries
 from pynwb.file import Subject
 from pynwb.image import ImageSeries
+from pynwb.misc import AnnotationSeries
 
 from mesofield.clock import TimestampKind
 from mesofield.data import contract
@@ -319,6 +321,7 @@ class _Builder:
         params = self.session.parameters()
         subject_vars, _, _ = partition_parameters(params)
         dob = params.get("DOB")
+        notes = self.session.timing["session_files"].get("notes")
         self.nwb = NWBFile(
             session_description=f"{identity.protocol or 'mesofield'} task-{identity.task}",
             identifier=f"{identity.subject}_{identity.session}_{manifest.content_hash()[:16]}",
@@ -326,6 +329,7 @@ class _Builder:
             session_id=f"ses-{identity.session}",
             experimenter=[identity.experimenter] if identity.experimenter else None,
             protocol=identity.protocol,
+            notes=self.session.path(notes).read_text(encoding="utf-8") if notes else None,
             subject=Subject(
                 subject_id=identity.subject,
                 species=params.get("species") or None,
@@ -339,6 +343,16 @@ class _Builder:
         for producer in manifest.producers:
             row = MAPPING[(producer.device_type, producer.data_type)]
             row.add(self, producer, row)
+        self._add_dataqueue_latency()
+        self.nwb.add_scratch(DynamicTable.from_dataframe(
+            pd.DataFrame({"parameter": list(params), "value": list(params.values())}),
+            name="experiment_configuration",
+            table_description="ExperimentConfig parameters for this run, as recorded in configuration.csv.",
+        ))
+        triggers = [
+            s["trigger_command_unix_s"] for s in self.session.timing["streams"].values()
+            if s.get("trigger_command_unix_s") is not None
+        ]
         self.nwb.add_scratch(
             json.dumps({
                 "builder": self.session.timing.get("builder", "mesofield.data.nwb"),
@@ -351,6 +365,10 @@ class _Builder:
                 "session_t0_tier": self.t0_tier,
                 "clock_anchor": self.session.timing["clock_anchor"],
                 "frame_ttl": self.frame_ttl,
+                "trigger_to_first_edge_s": (
+                    self.t0 - triggers[0]
+                    if triggers and self.t0_tier == "first_counter_edge" else None
+                ),
                 "advisories": self.advisories,
             }, indent=2),
             name="provenance",
@@ -362,6 +380,20 @@ class _Builder:
                 description="Pre-build and build-time advisories: the session built, but check these.",
             )
         return self.nwb
+
+
+    def _add_dataqueue_latency(self) -> None:
+        rel = self.session.timing["session_files"].get("dataqueue")
+        if rel is None:
+            return
+        queue = pd.read_csv(self.session.path(rel), usecols=["push_unix_s", "queue_latency_s"])
+        if queue.empty:
+            return
+        self.timing_series(TimeSeries(
+            name="dataqueue_latency", data=queue["queue_latency_s"].to_numpy(), unit="s",
+            timestamps=queue["push_unix_s"].to_numpy() - self.t0,
+            description="Dequeue minus receipt for every dataqueue row: how far the logger ran behind the devices.",
+        ))
 
 
 def build(target: str | Path) -> Path:
@@ -471,6 +503,20 @@ def _add_samples(b: _Builder, producer: ProducerEntry, row: Mapping) -> None:
 
 def _add_ttl_edges(b: _Builder, counter: ProducerEntry, row: Mapping) -> None:
     counts, times = _polls(b.session, counter)
+    table = _rows(b.session, counter)
+    b.timing_series(TimeSeries(
+        name=f"{counter.device_id}_read_duration",
+        data=(table["t_read_post"] - table["t_read_pre"]).to_numpy(), unit="s",
+        timestamps=times - b.t0,
+        description="Host time spent in each counter read, which bounds when its count was sampled.",
+    ))
+    trigger = b.session.timing["streams"][counter.device_id].get("trigger_command_unix_s")
+    if trigger is not None:
+        b.nwb.add_acquisition(AnnotationSeries(
+            name=f"{counter.device_id}_start_trigger", data=["DO start trigger pulse"],
+            timestamps=[trigger - b.t0],
+            description="Timestamp: command, when software wrote the start-trigger pulse.",
+        ))
     b.nwb.add_acquisition(TimeSeries(
         name=b.name(counter, row), data=counts, unit=row.unit, timestamps=times - b.t0,
         description=(
