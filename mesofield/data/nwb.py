@@ -447,7 +447,7 @@ def _add_camera(b: _Builder, camera: ProducerEntry, row: Mapping) -> None:
         b.drift_series(
             f"{name}_backend_clock_delta", receipt,
             (backend_ms - backend_ms[0]) / 1e3 - (receipt - receipt[0]),
-            "Capture backend clock (CAP_PROP_POS_MSEC) minus host clock (grab return, "
+            "Capture backend clock (CAP_PROP_POS_MSEC) minus host clock (retrieve return, "
             "receipt), relative to the first frame.",
         )
     counter = next((c for cam, c in b.session.ttl_cameras() if cam.device_id == camera.device_id), None)
