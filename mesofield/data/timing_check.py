@@ -43,7 +43,10 @@ def measure(nwb_path: str | Path) -> dict[str, float]:
         timing = f.processing["timing"].data_interfaces if "timing" in f.processing else {}
         for name, series in timing.items():
             t, y = series.timestamps[:], series.data[:]
-            if name.endswith("_clock_delta"):
+            # A core clock delta is the wall-clock correction applied to a camera's
+            # receipts: its bends are time synchronisation, and how well they were
+            # corrected shows in that camera's own clock delta.
+            if name.endswith("_clock_delta") and not name.endswith("_core_clock_delta"):
                 slope, intercept = np.polyfit(t, y, 1)
                 residual = y - (slope * t + intercept)
                 stream = name.removesuffix("_clock_delta")

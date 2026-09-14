@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -233,6 +234,19 @@ def test_a_stalled_counter_read_does_not_move_frames(session, built, tmp_path):
     with NWBHDF5IO(str(out), "r") as io:
         moved = io.read().acquisition["camera"].timestamps[:] - expected
     assert np.abs(moved).max() < 0.02  # about a poll interval, not the stalled read's 0.3 s midpoint
+
+
+def test_micromanager_receipts_follow_a_bending_wall_clock():
+    core = 1_700_000_000.0 + np.arange(0, 3600, 0.05)  # an hour at 20 fps, on the wall clock
+    elapsed = core - core[0]
+    wall_minus_host = 0.004 + 1.2e-5 * elapsed + 0.3 * (elapsed / 3600) ** 2
+    at = pd.Series(core).groupby(np.arange(len(core)) // nwb.CORE_CLOCK_BLOCK_FRAMES).median().to_numpy()
+    session = SimpleNamespace(core_clock=lambda camera: (at, -np.interp(at, core, wall_minus_host)))
+    camera = SimpleNamespace(time_basis=SimpleNamespace(clock_source="micromanager_core", known_offset_s=0.0))
+    stamps = pd.to_datetime(core, unit="s").strftime("%Y-%m-%d %H:%M:%S.%f")
+
+    receipt = nwb._receipt_unix(session, camera, [{"TimeReceivedByCore": s} for s in stamps])
+    np.testing.assert_allclose(receipt, core - wall_minus_host, atol=1e-4)
 
 
 def test_failed_write_leaves_no_file(session, tmp_path, monkeypatch):

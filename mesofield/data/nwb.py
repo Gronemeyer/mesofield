@@ -117,11 +117,14 @@ class _Session:
     def core_clock(self, camera: ProducerEntry) -> Optional[tuple[np.ndarray, np.ndarray]]:
         """``(core time, host minus core)`` per block of a Micro-Manager camera's frames.
 
-        Micro-Manager stamps ``TimeReceivedByCore`` from its own clock, which runs off
-        the host clock (11.5 ppm fast on the rig, 2026-09-14). Each frame's dataqueue
-        row also holds the host time its callback ran; a block's 1st percentile of
-        host minus core is the offset seen by the callbacks that ran soonest. ``None``
-        for any other clock, or without dataqueue rows for the camera.
+        Micro-Manager stamps ``TimeReceivedByCore`` from the system wall clock, which
+        time synchronisation keeps adjusting, while the host clock counts on the
+        performance counter (:mod:`mesofield.clock`). Their offset is neither constant
+        nor linear: on the rig it drifted 11.5 ppm, then bent by 300 ms within the hour
+        after an NTP sync (2026-09-14). Each frame's dataqueue row also holds the host
+        time its callback ran; a block's 1st percentile of host minus core is the
+        offset seen by the callbacks that ran soonest. ``None`` for any other clock,
+        or without dataqueue rows for the camera.
         """
         key = ("core_clock", camera.device_id)
         rel = self.timing["session_files"].get("dataqueue")
@@ -197,10 +200,7 @@ def _receipt_unix(session: _Session, camera: ProducerEntry, records: list[dict])
     if clock is None:
         return core
     at, offset = clock
-    if len(at) < 2:
-        return core + offset[0]
-    slope, intercept = np.polyfit(at - at[0], offset, 1)
-    return core + intercept + slope * (core - at[0])
+    return core + np.interp(core, at, offset)
 
 
 def _polls(session: _Session, counter: ProducerEntry) -> tuple[np.ndarray, np.ndarray]:
@@ -573,7 +573,7 @@ def _add_camera(b: _Builder, camera: ProducerEntry, row: Mapping) -> None:
             f"{name}_core_clock_delta", at + offset, -offset,
             "Micro-Manager's TimeReceivedByCore clock minus the host clock, per block of "
             f"{CORE_CLOCK_BLOCK_FRAMES} frames, from the frame callbacks that ran soonest. "
-            "Receipt timestamps are moved onto the host clock with its linear fit.",
+            "Receipt timestamps are moved onto the host clock by interpolating it.",
         )
     backend_ms = np.array([rec.get("backend_ms", np.nan) for rec in records], dtype=np.float64)
     if len(records) > 1 and np.all(np.isfinite(backend_ms)) and np.all(np.diff(backend_ms) > 0):
