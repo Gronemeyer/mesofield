@@ -13,3 +13,25 @@ checked_at,nwb,metric,value,limit,ok
 2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,treadmill:clock_delta_residual_ms,0.006500394320556815,max 10,True
 2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,treadmill:clock_delta_max_step_ms,0.26543709061638027,max 50,True
 2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,frame_edge_gap,nan,required; max_abs 2,False
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,session:anchor_uncertainty_ms,0.0007152557373046875,max 1,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,Dhyana:frame_edge_gap,0.0,max_abs 2,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,Dhyana:frame_edge_latency_ms,0.40553092956542924,max_abs 5,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,bodycam:clock_delta_ppm,18050.784697592837,max_abs 5000,False
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,bodycam:clock_delta_residual_ms,239.39928598132255,max 10,False
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,bodycam:clock_delta_max_step_ms,899.7321490477788,max 50,False
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,mesoscope:clock_delta_ppm,-1200.3865242101494,max_abs 5000,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,mesoscope:clock_delta_residual_ms,3.044776691667305,max 10,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,mesoscope:clock_delta_max_step_ms,18.556728796173466,max 50,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,mesoscope_core:clock_delta_ppm,11.532895891794432,max_abs 5000,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,mesoscope_core:clock_delta_residual_ms,0.052369686654218775,max 10,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,mesoscope_core:clock_delta_max_step_ms,0.02134501979164649,max 50,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,mesoscope:receipt_latency_p99_ms,25.650978088378906,max 100,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,pupil:clock_delta_ppm,496.97941364795156,max_abs 5000,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,pupil:clock_delta_residual_ms,0.0555886418607167,max 10,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,pupil:clock_delta_max_step_ms,2.693805702588925,max 50,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,pupil_core:clock_delta_ppm,11.532340241407143,max_abs 5000,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,pupil_core:clock_delta_residual_ms,0.058502331871680135,max 10,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,pupil_core:clock_delta_max_step_ms,0.125719064949667,max 50,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,treadmill:clock_delta_ppm,-6.024657927036655e-05,max_abs 100,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,treadmill:clock_delta_residual_ms,0.006820579963336362,max 10,True
+2026-09-14T18:19:01+00:00,sub-JG01_ses-soak2_task-etohlate_20260914T160529.nwb,treadmill:clock_delta_max_step_ms,0.2488460069378962,max 50,True
