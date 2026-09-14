@@ -431,13 +431,13 @@ class MockTtlCounter(Nidaq):
         ttl:
           type: mock_ttl_counter
           camera: camera
-          pulses_per_frame: 2
+          pulses_per_frame: 1
     """
 
     def __init__(self, cfg: Optional[Dict[str, Any]] = None, **kwargs: Any) -> None:
         cfg = dict(cfg or {}, development_mode=True)
         super().__init__(cfg, **kwargs)
-        self.pulses_per_frame = int(self.cfg.get("pulses_per_frame", 2))
+        self.pulses_per_frame = int(self.cfg.get("pulses_per_frame", 1))
         self._edges = 0
         self._camera: Any = None
 

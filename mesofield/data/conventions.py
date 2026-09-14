@@ -12,8 +12,8 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
-#: Edges the NI counter receives per mesoscope frame (camera exposure-out TTL).
-PULSES_PER_FRAME = 2
+#: Edges the NI counter receives per mesoscope frame (Dhyana "Global Exposure" output).
+PULSES_PER_FRAME = 1
 
 #: suite2p dF/F: ``F - NEUROPIL_SCALE * Fneu``, baseline at this percentile.
 NEUROPIL_SCALE = 0.3

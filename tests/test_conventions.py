@@ -10,7 +10,7 @@ from mesofield.data import conventions as C
 def test_frame_times_from_per_edge_rows():
     counts = np.arange(1, 21)
     times = 0.01 * counts
-    frames = C.frame_times_from_edges(counts, times, n_frames=10)
+    frames = C.frame_times_from_edges(counts, times, n_frames=10, pulses_per_frame=2)
     np.testing.assert_allclose(frames, 0.01 * (1 + 2 * np.arange(10)))
 
 
@@ -18,14 +18,14 @@ def test_frame_times_from_per_poll_samples_interpolate_between_polls():
     # Polls saw 0, 3, 5, 9 edges; edges truly arrive every 10 ms.
     counts = np.array([0, 3, 5, 9])
     times = np.array([0.0, 0.03, 0.05, 0.09])
-    frames = C.frame_times_from_edges(counts, times, n_frames=5)
+    frames = C.frame_times_from_edges(counts, times, n_frames=5, pulses_per_frame=2)
     np.testing.assert_allclose(frames, [0.01, 0.03, 0.05, 0.07, 0.09])
 
 
 def test_frame_times_extrapolate_past_last_sample():
     counts = np.array([1, 2, 3, 4])
     times = np.array([0.01, 0.02, 0.03, 0.04])
-    frames = C.frame_times_from_edges(counts, times, n_frames=3)
+    frames = C.frame_times_from_edges(counts, times, n_frames=3, pulses_per_frame=2)
     np.testing.assert_allclose(frames, [0.01, 0.03, 0.05])
 
 
