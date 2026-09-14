@@ -437,6 +437,11 @@ class ExperimentConfig(ConfigRegister):
                 loops = int(camera.sampling_rate * self.sequence_duration)
             except Exception:
                 loops = 5
+            # A secondary camera must outlast the run, which the primary or the duration
+            # cap ends. Cameras run slightly faster than nominal (the rig's within 0.2%),
+            # and a sequence that ends first flushes its writer while others still record.
+            if not camera.is_primary:
+                loops = int(loops * 1.01)
 
         metadata = dict(self.hardware.__dict__)
         metadata["led_sequence"] = self.led_pattern

@@ -786,6 +786,8 @@ class Procedure:
                 self.save_data()
                 self._write_acquisition_manifest()
             gc.unfreeze()
+            if self._log_gc_pause in gc.callbacks:
+                gc.callbacks.remove(self._log_gc_pause)
             self.on_finished()
             self.events.procedure_finished.emit()
             # Raws and manifest are on disk; building the NWB takes long enough that it
