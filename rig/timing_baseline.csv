@@ -1,0 +1,15 @@
+checked_at,nwb,metric,value,limit,ok
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,session:anchor_uncertainty_ms,0.000476837158203125,max 1,True
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,bodycam:clock_delta_ppm,-827.2093570605571,max_abs 5000,True
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,bodycam:clock_delta_residual_ms,2113.4287582992556,max 10,False
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,bodycam:clock_delta_max_step_ms,942.1919378625852,max 50,False
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,mesoscope:clock_delta_ppm,-1529.4248872183632,max_abs 5000,True
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,mesoscope:clock_delta_residual_ms,0.0902663827656719,max 10,True
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,mesoscope:clock_delta_max_step_ms,22.39597764113801,max 50,True
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,pupil:clock_delta_ppm,496.998434184181,max_abs 5000,True
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,pupil:clock_delta_residual_ms,0.08365407039186608,max 10,True
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,pupil:clock_delta_max_step_ms,1.7176998204146976,max 50,True
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,treadmill:clock_delta_ppm,-0.00015810342152299407,max_abs 100,True
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,treadmill:clock_delta_residual_ms,0.006500394320556815,max 10,True
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,treadmill:clock_delta_max_step_ms,0.26543709061638027,max 50,True
+2026-09-13T23:52:27+00:00,sub-JG01_ses-soak_task-etohlate_20260913T215208.nwb,frame_edge_gap,nan,required; max_abs 2,False
