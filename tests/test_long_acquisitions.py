@@ -12,6 +12,7 @@ from pymmcore_plus import CMMCorePlus
 from pymmcore_plus.core._sequencing import SequencedEvent
 
 from mesofield.data.writer import CV2Writer, OMEWriter
+from mesofield.devices.base import BaseDataProducer
 from mesofield.engines import DevEngine
 
 
@@ -42,3 +43,14 @@ def test_writers_keep_frame_metadata_as_text_and_write_the_same_sidecar(tmp_path
     assert json.loads((tmp_path / "cam.mp4_frame_metadata.json").read_text()) == {
         "frame_metadatas": {}, "frames": [{"index": 0, "device_ts": 1.5}],
     }
+
+
+def test_buffered_dict_samples_leave_the_garbage_collector_and_read_back_unchanged():
+    producer = BaseDataProducer({"id": "counter"})
+    producer.record({"count": np.int64(3), "t_read_pre": 1.5}, ts=1.0)
+    producer.record(7, ts=2.0)
+    for _ in range(3):  # tuples of plain values stop being tracked after a couple of full passes
+        gc.collect()
+
+    assert not gc.is_tracked(producer._buffer[0])  # a row holding a dict never would
+    assert producer.get_data() == [(1.0, {"count": 3, "t_read_pre": 1.5}), (2.0, 7)]

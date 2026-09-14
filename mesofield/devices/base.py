@@ -225,8 +225,12 @@ class BaseDataProducer(BaseDevice):
         """
         if ts is None:
             ts = clock.unix_now()
+        # A dict payload is held as ``(ts, None, keys, values)``: rows holding dicts stay
+        # tracked by the cyclic garbage collector, and its full passes over hours of
+        # samples pause every thread (~60 ms for 2 h of NI polls and treadmill rows).
+        row = (ts, None, tuple(payload), tuple(payload.values())) if isinstance(payload, dict) else (ts, payload)
         with self._buffer_lock:
-            self._buffer.append((ts, payload))
+            self._buffer.append(row)
         try:
             self.signals.data.emit(payload, ts)
         except Exception as exc:
@@ -291,7 +295,8 @@ class BaseDataProducer(BaseDevice):
     # -- data access -----------------------------------------------------
     def get_data(self) -> list[Tuple[float, Any]]:
         with self._buffer_lock:
-            return list(self._buffer)
+            rows = list(self._buffer)
+        return [(row[0], dict(zip(row[2], row[3]))) if len(row) == 4 else row for row in rows]
 
     def save_data(self, path: Optional[str] = None) -> Optional[str]:
         target = path or self.output_path
