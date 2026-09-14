@@ -219,6 +219,22 @@ def test_drift_advisory_is_written_into_the_file(session, tmp_path):
         assert "ppm" in f.processing["timing"]["treadmill_clock_delta"].comments
 
 
+def test_a_stalled_counter_read_does_not_move_frames(session, built, tmp_path):
+    copy = _copy(session, tmp_path)
+    csv_path = copy / _producer(copy, "ttl")["output_path"]
+    table = pd.read_csv(csv_path)
+    stalled = len(table) // 2
+    table.loc[stalled, "t_read_post"] = table.loc[stalled, "t_read_pre"] + 0.6
+    table.to_csv(csv_path, index=False)
+
+    out = nwb.build(copy)
+    with NWBHDF5IO(str(built), "r") as io:
+        expected = io.read().acquisition["camera"].timestamps[:]
+    with NWBHDF5IO(str(out), "r") as io:
+        moved = io.read().acquisition["camera"].timestamps[:] - expected
+    assert np.abs(moved).max() < 0.02  # about a poll interval, not the stalled read's 0.3 s midpoint
+
+
 def test_failed_write_leaves_no_file(session, tmp_path, monkeypatch):
     copy = _copy(session, tmp_path)
 

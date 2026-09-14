@@ -55,6 +55,11 @@ FRAME_EDGE_UNCERTAIN_PERIODS = 0.25
 #: Leading frames received this many frame periods later than the median latency
 #: were exposed before their sequence restarted a free-running camera.
 STALE_FRAME_PERIODS = 5
+#: A counter read that took longer than this does not say when during it the count was taken.
+POLL_READ_MAX_S = 0.005
+#: Frames per block when reading Micro-Manager's clock offset. A block's 1st percentile
+#: ignores callbacks delayed by host stalls shorter than the block.
+CORE_CLOCK_BLOCK_FRAMES = 250
 
 
 class Regime(str, Enum):
@@ -96,7 +101,7 @@ class _Session:
     manifest_path: Path
     manifest: AcquisitionManifest
     timing: dict
-    frame_cache: dict = field(default_factory=dict)
+    cache: dict = field(default_factory=dict)
 
     @property
     def root(self) -> Path:
@@ -104,9 +109,38 @@ class _Session:
 
     def frames(self, camera: ProducerEntry) -> tuple[list[dict], list[int]]:
         """:func:`_frames` for ``camera``, read once per session."""
-        if camera.device_id not in self.frame_cache:
-            self.frame_cache[camera.device_id] = _frames(self, camera)
-        return self.frame_cache[camera.device_id]
+        key = ("frames", camera.device_id)
+        if key not in self.cache:
+            self.cache[key] = _frames(self, camera)
+        return self.cache[key]
+
+    def core_clock(self, camera: ProducerEntry) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        """``(core time, host minus core)`` per block of a Micro-Manager camera's frames.
+
+        Micro-Manager stamps ``TimeReceivedByCore`` from its own clock, which runs off
+        the host clock (11.5 ppm fast on the rig, 2026-09-14). Each frame's dataqueue
+        row also holds the host time its callback ran; a block's 1st percentile of
+        host minus core is the offset seen by the callbacks that ran soonest. ``None``
+        for any other clock, or without dataqueue rows for the camera.
+        """
+        key = ("core_clock", camera.device_id)
+        rel = self.timing["session_files"].get("dataqueue")
+        if key not in self.cache:
+            self.cache[key] = None
+            if camera.time_basis.clock_source == "micromanager_core" and rel:
+                if ("dataqueue",) not in self.cache:
+                    self.cache[("dataqueue",)] = pd.read_csv(
+                        self.path(rel), usecols=["push_unix_s", "device_ts", "device_id"],
+                        dtype={"device_ts": str, "device_id": str},
+                    )
+                queue = self.cache[("dataqueue",)]
+                rows = queue[queue["device_id"] == camera.device_id]
+                if len(rows):
+                    core = _core_unix(rows["device_ts"].to_list(), camera)
+                    table = pd.DataFrame({"core": core, "offset": rows["push_unix_s"].to_numpy() - core})
+                    blocks = table.groupby(np.arange(len(table)) // CORE_CLOCK_BLOCK_FRAMES)
+                    self.cache[key] = (blocks["core"].median().to_numpy(), blocks["offset"].quantile(0.01).to_numpy())
+        return self.cache[key]
 
     def path(self, rel: str) -> Path:
         return self.root / rel
@@ -144,8 +178,13 @@ def _frames(session: _Session, camera: ProducerEntry) -> tuple[list[dict], list[
     return records, [int(camera.calibration["width"]), int(camera.calibration["height"])]
 
 
+def _core_unix(stamps: list[str], camera: ProducerEntry) -> np.ndarray:
+    """``TimeReceivedByCore`` strings as Unix seconds on Micro-Manager's own clock."""
+    return pd.to_datetime(stamps, utc=True).as_unit("ns").asi8 / 1e9 + camera.time_basis.known_offset_s
+
+
 def _receipt_unix(session: _Session, camera: ProducerEntry, records: list[dict]) -> np.ndarray:
-    """Unix time each frame was received by software."""
+    """Unix time each frame was received by software, on the host clock."""
     basis = camera.time_basis
     if "device_ts" in records[0]:  # self-driven capture loop
         stamps = np.array([rec["device_ts"] for rec in records], dtype=np.float64)
@@ -153,14 +192,21 @@ def _receipt_unix(session: _Session, camera: ProducerEntry, records: list[dict])
             anchor = session.timing["clock_anchor"]
             return anchor["unix_s"] + (stamps - anchor["perf_counter_s"])
         return stamps + basis.known_offset_s
-    stamps = [rec.get("camera_metadata", rec)["TimeReceivedByCore"] for rec in records]
-    ns = pd.to_datetime(stamps, utc=True).as_unit("ns").asi8
-    return ns / 1e9 + basis.known_offset_s
+    core = _core_unix([rec.get("camera_metadata", rec)["TimeReceivedByCore"] for rec in records], camera)
+    clock = session.core_clock(camera)
+    if clock is None:
+        return core
+    at, offset = clock
+    if len(at) < 2:
+        return core + offset[0]
+    slope, intercept = np.polyfit(at - at[0], offset, 1)
+    return core + intercept + slope * (core - at[0])
 
 
 def _polls(session: _Session, counter: ProducerEntry) -> tuple[np.ndarray, np.ndarray]:
-    """Cumulative edge counts and the midpoint time of each counter read."""
-    table = pd.read_csv(session.path(counter.output_path))
+    """Cumulative edge counts and read midpoints of the counter reads that returned promptly."""
+    table = _rows(session, counter)
+    table = table[table["t_read_post"] - table["t_read_pre"] <= POLL_READ_MAX_S]
     times = (table["t_read_pre"].to_numpy() + table["t_read_post"].to_numpy()) / 2
     return table["count"].to_numpy(), times
 
@@ -520,6 +566,15 @@ def _add_camera(b: _Builder, camera: ProducerEntry, row: Mapping) -> None:
         return
     name = b.name(camera, row)
     receipt = _receipt_unix(b.session, camera, records)
+    core_clock = b.session.core_clock(camera)
+    if core_clock is not None and len(core_clock[0]) > 1:
+        at, offset = core_clock
+        b.drift_series(
+            f"{name}_core_clock_delta", at + offset, -offset,
+            "Micro-Manager's TimeReceivedByCore clock minus the host clock, per block of "
+            f"{CORE_CLOCK_BLOCK_FRAMES} frames, from the frame callbacks that ran soonest. "
+            "Receipt timestamps are moved onto the host clock with its linear fit.",
+        )
     backend_ms = np.array([rec.get("backend_ms", np.nan) for rec in records], dtype=np.float64)
     if len(records) > 1 and np.all(np.isfinite(backend_ms)) and np.all(np.diff(backend_ms) > 0):
         b.drift_series(
@@ -608,8 +663,9 @@ def _add_samples(b: _Builder, producer: ProducerEntry, row: Mapping) -> None:
 
 
 def _add_ttl_edges(b: _Builder, counter: ProducerEntry, row: Mapping) -> None:
-    counts, times = _polls(b.session, counter)
     table = _rows(b.session, counter)
+    counts = table["count"].to_numpy()
+    times = (table["t_read_pre"].to_numpy() + table["t_read_post"].to_numpy()) / 2
     b.timing_series(TimeSeries(
         name=f"{counter.device_id}_read_duration",
         data=(table["t_read_post"] - table["t_read_pre"]).to_numpy(), unit="s",

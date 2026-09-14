@@ -2,8 +2,9 @@
 
 The golden session is rewritten in the raw shapes the pre-contract backlog has: no
 ``extra["mesofield"]``, a manifest that names the YAML suffix instead of the file
-the camera wrote, naive local ``TimeReceivedByCore`` and ``packet_ts``, a
-boot-origin ``queue_elapsed``, and one NI row per edge.
+the camera wrote, naive local ``packet_ts`` and ``TimeReceivedByCore`` (the latter
+on a Micro-Manager clock that runs off the host clock), a boot-origin
+``queue_elapsed``, and one NI row per edge.
 """
 
 from __future__ import annotations
@@ -24,11 +25,18 @@ from mesofield.migrate.legacy import migrate
 
 GOLDEN = Path(__file__).parent / "fixtures" / "timing_golden"
 TZ = "America/New_York"
+# Micro-Manager's receipt clock: 5 ms ahead of the host clock and gaining 100 ppm.
+CORE_OFFSET_S, CORE_DRIFT = 0.005, 1e-4
 
 
 def _local(unix) -> pd.Series:
     stamps = pd.to_datetime(pd.Series(unix), unit="s", utc=True).dt.tz_convert(TZ).dt.tz_localize(None)
     return stamps.dt.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def _core_clock(unix) -> np.ndarray:
+    unix = np.asarray(unix, dtype=np.float64)
+    return unix + CORE_OFFSET_S + CORE_DRIFT * (unix - unix[0])
 
 
 def _legacy_session(tmp_path: Path) -> tuple[Path, dict]:
@@ -49,7 +57,7 @@ def _legacy_session(tmp_path: Path) -> tuple[Path, dict]:
     (session / camera["output_path"]).rename(session / written)
     (session / camera["metadata_path"]).unlink()
     camera["metadata_path"] = written + "_frame_metadata.json"
-    local = _local(reference["receipt_unix"])
+    local = _local(_core_clock(reference["receipt_unix"]))
     (session / camera["metadata_path"]).write_text(json.dumps({"p0": [
         {"camera_metadata": {"TimeReceivedByCore": s, "ImageNumber": str(i), "Width": "16", "Height": "12"}}
         for i, s in enumerate(local)
@@ -57,6 +65,9 @@ def _legacy_session(tmp_path: Path) -> tuple[Path, dict]:
 
     queue_path = session / timing["session_files"]["dataqueue"]
     queue = pd.read_csv(queue_path)
+    frames = queue["device_id"] == "camera"
+    queue["device_ts"] = queue["device_ts"].astype(object)
+    queue.loc[frames, "device_ts"] = _local(_core_clock(queue.loc[frames, "device_ts"].astype(float))).to_numpy()
     reference["perf_epoch"] = timing["clock_anchor"]["unix_s"] - 250_000.0
     legacy_queue = pd.DataFrame({
         "queue_elapsed": queue["pop_unix_s"] - reference["perf_epoch"],
@@ -96,12 +107,16 @@ def test_migrated_legacy_session_builds_on_the_same_timeline(tmp_path):
         timestamps = frames.timestamps[:]
         receipt = timestamps + f.processing["timing"]["camera_receipt_latency"].data[:] + provenance["session_t0_unix_s"]
         treadmill = f.acquisition["treadmill_speed"].timestamps[:]
+        core = f.processing["timing"]["camera_core_clock_delta"]
+        core_ppm = np.polyfit(core.timestamps[:], core.data[:], 1)[0] * 1e6
     assert provenance["builder"] == "migrated"
     assert provenance["session_t0_tier"] == "first_frame_edge"
     assert abs(provenance["clock_anchor"]["unix_s"] - reference["perf_epoch"]) < 0.01
     assert len(timestamps) == reference["n_frames"]
     assert external_file.endswith("_mesoscope.ome.tiff")
-    np.testing.assert_allclose(receipt, reference["receipt_unix"], atol=2e-6)
+    # Receipts come back onto the host clock, to within a frame callback's latency.
+    np.testing.assert_allclose(receipt, reference["receipt_unix"], atol=1e-3)
+    assert abs(core_ppm - CORE_DRIFT * 1e6) < 20
     assert treadmill[0] < timestamps[-1] and treadmill[-1] > timestamps[0]
 
 
