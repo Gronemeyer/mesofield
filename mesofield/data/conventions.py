@@ -69,25 +69,35 @@ def frame_times_from_edges(
     return interpolate_edge_times(counts, times, edges)
 
 
+def edge_period(counts: np.ndarray, times: np.ndarray) -> float:
+    """Mean seconds per edge between the first and last change of a polled counter."""
+    counts = np.asarray(counts, dtype=np.float64)
+    changed = np.flatnonzero(np.diff(counts)) + 1
+    return float((times[changed[-1]] - times[changed[0]]) / (counts[changed[-1]] - counts[changed[0]]))
+
+
 def edge_times_from_polls(
     counts: np.ndarray, times: np.ndarray, edges: np.ndarray
 ) -> np.ndarray:
     """Time of each cumulative edge number, from a polled edge counter.
 
-    ``counts`` is the (non-decreasing) cumulative count read at ``times``. Edges
-    that arrived between two polls are spread evenly across that interval;
-    edges past the last change extrapolate at the mean edge period.
+    ``counts`` is the (non-decreasing) cumulative count read at ``times``. The
+    edges first seen at a poll arrived since the previous poll; each is placed at
+    the centre of its equal share of that interval, which biases it toward
+    neither poll. A row repeated at the same time with the previous count is a
+    zero-width interval, so individually recorded edges keep their exact times.
+    Edges past the last reading continue at the mean edge period.
     """
     counts = np.asarray(counts, dtype=np.float64)
     times = np.asarray(times, dtype=np.float64)
     edges = np.asarray(edges, dtype=np.float64)
     j = np.clip(np.searchsorted(counts, edges, side="left"), 1, len(counts) - 1)
     c0, c1, t0, t1 = counts[j - 1], counts[j], times[j - 1], times[j]
-    out = t0 + (edges - c0) / (c1 - c0) * (t1 - t0)
-    changed = np.flatnonzero(np.diff(counts)) + 1
-    period = (times[changed[-1]] - times[changed[0]]) / (counts[changed[-1]] - counts[changed[0]])
+    out = t0 + (edges - c0 - 0.5) / (c1 - c0) * (t1 - t0)
     past = edges > counts[-1]
-    out[past] = times[changed[-1]] + (edges[past] - counts[-1]) * period
+    if past.any():
+        last = edge_times_from_polls(counts, times, [counts[-1]])[0]
+        out[past] = last + (edges[past] - counts[-1]) * edge_period(counts, times)
     return out
 
 

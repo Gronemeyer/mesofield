@@ -249,6 +249,8 @@ class MockFrameProducer(BaseCamera, BaseDataProducer):
     bids_type: ClassVar[Optional[str]] = "func"
     data_type: ClassVar[str] = "frames"
     clock_source: ClassVar[str] = "wall_unix_s"
+    # The mock counter counts a frame's edges the moment the frame is emitted.
+    exposure_s = 0.0
 
     def __init__(self, cfg: Optional[Dict[str, Any]] = None, **kwargs: Any) -> None:
         BaseDataProducer.__init__(self, cfg, **kwargs)

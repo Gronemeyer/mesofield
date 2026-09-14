@@ -29,18 +29,19 @@ def test_frame_times_extrapolate_past_last_sample():
     np.testing.assert_allclose(frames, [0.01, 0.03, 0.05])
 
 
-def test_edge_times_from_polls_spread_edges_across_the_poll_interval():
+def test_edge_times_from_polls_centre_edges_in_their_share_of_the_poll_interval():
     counts = np.array([0, 0, 2, 2, 3])
     times = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
-    np.testing.assert_allclose(C.edge_times_from_polls(counts, times, [1, 2, 3]), [1.5, 2.0, 4.0])
+    np.testing.assert_allclose(C.edge_times_from_polls(counts, times, [1, 2, 3]), [1.25, 1.75, 3.5])
     # Past the last reading, edges continue at the mean edge period (2 s here).
-    np.testing.assert_allclose(C.edge_times_from_polls(counts, times, [4]), [6.0])
+    np.testing.assert_allclose(C.edge_times_from_polls(counts, times, [4]), [5.5])
 
 
-def test_edge_times_from_per_edge_rows_are_the_rows_themselves():
-    counts = np.arange(1, 11)
-    times = 0.01 * counts + 0.003
-    np.testing.assert_allclose(C.edge_times_from_polls(counts, times, counts), times)
+def test_edges_recorded_as_zero_width_polls_keep_their_times():
+    edge_times = 0.01 * np.arange(1, 11) + 0.003
+    counts = np.column_stack([np.arange(0, 10), np.arange(1, 11)]).ravel()
+    times = np.repeat(edge_times, 2)
+    np.testing.assert_allclose(C.edge_times_from_polls(counts, times, np.arange(1, 11)), edge_times)
 
 
 def test_partition_parameters():

@@ -63,11 +63,16 @@ def _dataqueue(path: Path, tz: str) -> tuple[Path, dict]:
 
 
 def _nidaq(path: Path) -> Path:
-    """Legacy NI rows are one per edge; rewrite them as the poll rows ``Nidaq`` records."""
+    """Legacy NI rows are one per edge; rewrite them as the poll rows ``Nidaq`` records.
+
+    Each edge time becomes a zero-width poll interval (the previous count, then the
+    new one, at the same time), so the edges keep their recorded times.
+    """
     edges = pd.read_csv(path)
     polls = edges.groupby("timestamp", sort=False)["payload"].max()
-    t = np.concatenate([[polls.index[0]], polls.index])
-    count = np.concatenate([[0], polls.to_numpy()])
+    t = np.repeat(polls.index.to_numpy(), 2)
+    after = polls.to_numpy()
+    count = np.column_stack([np.concatenate([[0], after[:-1]]), after]).ravel()
     out = _migrated_name(path, ".csv")
     _write_csv(pd.DataFrame({
         "timestamp": t, "poll_seq": np.arange(len(t)), "t_read_pre": t, "t_read_post": t, "count": count,

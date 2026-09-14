@@ -97,7 +97,7 @@ def test_migrated_legacy_session_builds_on_the_same_timeline(tmp_path):
         receipt = timestamps + f.processing["timing"]["camera_receipt_latency"].data[:] + provenance["session_t0_unix_s"]
         treadmill = f.acquisition["treadmill_speed"].timestamps[:]
     assert provenance["builder"] == "migrated"
-    assert provenance["session_t0_tier"] == "first_counter_edge"
+    assert provenance["session_t0_tier"] == "first_frame_edge"
     assert abs(provenance["clock_anchor"]["unix_s"] - reference["perf_epoch"]) < 0.01
     assert len(timestamps) == reference["n_frames"]
     assert external_file.endswith("_mesoscope.ome.tiff")

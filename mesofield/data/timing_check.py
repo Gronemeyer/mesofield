@@ -37,7 +37,9 @@ def measure(nwb_path: str | Path) -> dict[str, float]:
         provenance = json.loads(f.scratch["provenance"].data)
         metrics = {"session:anchor_uncertainty_ms": provenance["clock_anchor"]["uncertainty_s"] * 1e3}
         for camera, ttl in provenance["frame_ttl"].items():
-            metrics[f"{camera}:frame_edge_gap"] = ttl["edges"] / ttl["pulses_per_frame"] - ttl["frames"]
+            metrics[f"{camera}:frame_edge_gap"] = ttl["missing_frames"]
+            if ttl["latency_minus_exposure_s"] is not None:
+                metrics[f"{camera}:frame_edge_latency_ms"] = ttl["latency_minus_exposure_s"] * 1e3
         timing = f.processing["timing"].data_interfaces if "timing" in f.processing else {}
         for name, series in timing.items():
             t, y = series.timestamps[:], series.data[:]

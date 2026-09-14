@@ -49,6 +49,11 @@ class MMCamera(BaseCamera, DataProducer, HardwareDevice):
     bids_type: ClassVar[Optional[str]] = "func"
     writer: OMEWriter | CV2Writer
 
+    @property
+    def exposure_s(self) -> Optional[float]:
+        """Current exposure in seconds, as Micro-Manager reports it."""
+        return self.core.getExposure() / 1e3 if self.core is not None else None
+
     def __init__(self, cfg: dict):
         # BaseCamera surface (signals, identity, viewer cosmetics, output
         # slots, logger). MMCamera carries an explicit `backend` (set from

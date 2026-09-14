@@ -7,8 +7,8 @@ problems (refuse to build) from advisories (build, and record them in the file).
 Raw imaging is referenced in place via ``external_file``, never embedded.
 
 Every stream lands on one timeline whose zero is the session t0, resolved in
-tiers: the first frame-TTL edge on an NI counter, else the primary camera's
-first frame, else the procedure start time.
+tiers: the exposure edge of a frame-TTL camera's first frame on an NI counter,
+else the primary camera's first frame, else the procedure start time.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from pynwb.misc import AnnotationSeries
 from mesofield.clock import TimestampKind
 from mesofield.data import contract
 from mesofield.data.conventions import (
-    edge_times_from_polls, partition_parameters, psychopy_keypress_rt, psychopy_t0,
+    edge_period, edge_times_from_polls, partition_parameters, psychopy_keypress_rt, psychopy_t0,
 )
 from mesofield.utils.atomic import atomic_path
 
@@ -49,6 +49,12 @@ EDGE_MISMATCH_FATAL_FRAMES = 5
 EDGE_MISMATCH_FATAL_FRACTION = 0.001
 #: A device-minus-host clock slope beyond this is recorded as an advisory.
 DRIFT_ADVISORY_PPM = 100.0
+#: Frame 0's edge is flagged as uncertain when the median receipt latency lies this
+#: many edge periods from the exposure time.
+FRAME_EDGE_UNCERTAIN_PERIODS = 0.25
+#: Leading frames received this many frame periods later than the median latency
+#: were exposed before their sequence restarted a free-running camera.
+STALE_FRAME_PERIODS = 5
 
 
 class Regime(str, Enum):
@@ -90,10 +96,17 @@ class _Session:
     manifest_path: Path
     manifest: AcquisitionManifest
     timing: dict
+    frame_cache: dict = field(default_factory=dict)
 
     @property
     def root(self) -> Path:
         return self.manifest_path.parent
+
+    def frames(self, camera: ProducerEntry) -> tuple[list[dict], list[int]]:
+        """:func:`_frames` for ``camera``, read once per session."""
+        if camera.device_id not in self.frame_cache:
+            self.frame_cache[camera.device_id] = _frames(self, camera)
+        return self.frame_cache[camera.device_id]
 
     def path(self, rel: str) -> Path:
         return self.root / rel
@@ -154,6 +167,57 @@ def _polls(session: _Session, counter: ProducerEntry) -> tuple[np.ndarray, np.nd
 
 def _rows(session: _Session, producer: ProducerEntry) -> pd.DataFrame:
     return pd.read_csv(session.path(producer.output_path))
+
+
+class _FrameEdges(NamedTuple):
+    """A frame-TTL camera's frames placed on its counter's edges."""
+
+    first_edge: int              # cumulative edge number of frame 0's exposure onset
+    edges: int                   # edges counted over the whole recording
+    missing: int                 # frames whose onset edge the counter never counted
+    latency_s: Optional[float]   # median receipt latency minus exposure; None without an exposure
+    edge_period_s: float
+    timestamps: np.ndarray       # exposure onset of each frame, Unix seconds
+    stale: int                   # leading frames exposed before the sequence restarted the camera
+
+
+def _frame_edges(session: _Session, camera: ProducerEntry, counter: ProducerEntry) -> _FrameEdges:
+    """Place each frame of a frame-TTL camera on its exposure-onset edge.
+
+    A free-running camera pulses the counter while idle, and a sequence can open
+    with frames exposed before it started, so frame 0 is not simply the first
+    edge counted. It is the edge that puts the median receipt latency (receipt
+    minus onset) nearest the camera's exposure time, the time a frame takes to
+    exist once its exposure begins. A session without a recorded exposure time
+    places frame 0 on the first edge. The camera hands over the frames it exposed
+    before the sequence restarted it first; they arrive at least
+    ``STALE_FRAME_PERIODS`` frames late and are counted as stale.
+    """
+    records, _ = session.frames(camera)
+    receipt = _receipt_unix(session, camera, records)
+    counts, times = _polls(session, counter)
+    ppf = camera.calibration["frame_ttl"]["pulses_per_frame"]
+    exposure = camera.calibration.get("exposure_s")
+    offsets = ppf * np.arange(len(records))
+    period = edge_period(counts, times)
+
+    def latency(first: int) -> float:
+        return float(np.median(receipt - edge_times_from_polls(counts, times, first + offsets)) - exposure)
+
+    first, latency_s = 1, None
+    if exposure is not None:
+        guess = 1 + int(round(latency(1) / period))
+        first = min((guess - 1, guess, guess + 1), key=lambda edge: abs(latency(edge)))
+        latency_s = latency(first)
+    last = first + int(offsets[-1])
+    missing = max(0, -((first - 1) // ppf)) + max(0, -((int(counts[-1]) - last) // ppf))
+    timestamps = edge_times_from_polls(counts, times, first + offsets)
+    stale = 0
+    if latency_s is not None:
+        lag = receipt - timestamps
+        late = lag - np.median(lag) > STALE_FRAME_PERIODS * ppf * period
+        stale = int(np.argmax(~late)) if late[0] else 0
+    return _FrameEdges(first, int(counts[-1]), missing, latency_s, period, timestamps, stale)
 
 
 # --------------------------------------------------------------------------- #
@@ -224,23 +288,34 @@ def check(target: str | Path) -> Report:
                 f"{camera.calibration['frame_ttl']['counter']!r} is not a declared ttl_edges stream"
             )
             continue
-        n_frames = len(_frames(session, camera)[0])
-        ppf = camera.calibration["frame_ttl"]["pulses_per_frame"]
-        edges = int(_polls(session, counter)[0][-1]) if len(_rows(session, counter)) else 0
-        gap = abs(edges / ppf - n_frames)
+        n_frames = len(session.frames(camera)[0])
+        if not n_frames:
+            continue
+        if _rows(session, counter).empty or not _polls(session, counter)[0][-1]:
+            report.fatal.append(f"{camera.device_id}: {counter.device_id} counted no edges")
+            continue
+        placed = _frame_edges(session, camera, counter)
         limit = max(EDGE_MISMATCH_FATAL_FRAMES, EDGE_MISMATCH_FATAL_FRACTION * n_frames)
-        summary = (
-            f"{camera.device_id}: {counter.device_id} counted {edges} edges for "
-            f"{n_frames} frames at {ppf} pulses/frame ({gap:g} frames apart)"
-        )
-        if gap > limit:
-            report.fatal.append(f"{summary}; tolerance is {limit:g} frames")
-        elif gap:
-            report.advisory.append(f"{summary}; within tolerance")
+        if placed.missing:
+            (report.fatal if placed.missing > limit else report.advisory).append(
+                f"{camera.device_id}: {placed.missing} of {n_frames} frames have no exposure edge on "
+                f"{counter.device_id} ({placed.edges} edges, frame 0 at edge {placed.first_edge}); "
+                f"tolerance is {limit:g} frames"
+            )
+        if placed.latency_s is None:
+            report.advisory.append(
+                f"{camera.device_id}: no exposure time was recorded, so frame 0 is assumed to be "
+                f"the first edge {counter.device_id} counted"
+            )
+        elif abs(placed.latency_s) > FRAME_EDGE_UNCERTAIN_PERIODS * placed.edge_period_s:
+            report.advisory.append(
+                f"{camera.device_id}: frame 0's edge is uncertain; the median receipt latency is "
+                f"{placed.latency_s * 1e3:+.1f} ms from the exposure time"
+            )
 
     for producer in session.manifest.producers:
         if producer.device_type == "camera":
-            if not _frames(session, producer)[0]:
+            if not session.frames(producer)[0]:
                 message = f"{producer.device_id}: recorded no frames"
                 required = producer.device_id == primary or producer.device_id in ttl_ids
                 (report.fatal if required else report.advisory).append(message)
@@ -276,16 +351,19 @@ class _Builder:
         self.advisories = advisories
         self.frame_ttl: dict[str, dict] = {}
         self.tz = timezone(timedelta(seconds=session.timing["clock_anchor"]["utc_offset_s"]))
+        self.placed = {
+            camera.device_id: _frame_edges(session, camera, counter)
+            for camera, counter in session.ttl_cameras() if session.frames(camera)[0]
+        }
         self.t0, self.t0_tier = self._resolve_t0()
 
     def _resolve_t0(self) -> tuple[float, str]:
         session = self.session
-        for _camera, counter in session.ttl_cameras():
-            counts, times = _polls(session, counter)
-            return float(edge_times_from_polls(counts, times, [1])[0]), "first_counter_edge"
+        for placed in self.placed.values():
+            return float(placed.timestamps[0]), "first_frame_edge"
         primary = session.producer(session.timing.get("primary_device", ""))
         if primary is not None and primary.device_type == "camera":
-            records, _ = _frames(session, primary)
+            records, _ = session.frames(primary)
             return float(_receipt_unix(session, primary, records[:1])[0]), "first_primary_frame"
         self.advisories.append(
             "session t0 fell to the weakest tier: the procedure start time, not a "
@@ -376,7 +454,7 @@ class _Builder:
                 "frame_ttl": self.frame_ttl,
                 "trigger_to_first_edge_s": (
                     self.t0 - triggers[0]
-                    if triggers and self.t0_tier == "first_counter_edge" else None
+                    if triggers and self.t0_tier == "first_frame_edge" else None
                 ),
                 "advisories": self.advisories,
             }, indent=2),
@@ -437,7 +515,7 @@ _KIND = {
 
 
 def _add_camera(b: _Builder, camera: ProducerEntry, row: Mapping) -> None:
-    records, dimension = _frames(b.session, camera)
+    records, dimension = b.session.frames(camera)
     if not records:
         return
     name = b.name(camera, row)
@@ -450,28 +528,39 @@ def _add_camera(b: _Builder, camera: ProducerEntry, row: Mapping) -> None:
             "Capture backend clock (CAP_PROP_POS_MSEC) minus host clock (retrieve return, "
             "receipt), relative to the first frame.",
         )
-    counter = next((c for cam, c in b.session.ttl_cameras() if cam.device_id == camera.device_id), None)
     kind, timestamps = TimestampKind.RECEIPT, receipt
-    if counter is not None:
-        ppf = camera.calibration["frame_ttl"]["pulses_per_frame"]
-        counts, times = _polls(b.session, counter)
-        timestamps = edge_times_from_polls(counts, times, 1 + ppf * np.arange(len(records)))
+    placed = b.placed.get(camera.device_id)
+    if placed is not None:
+        ttl = camera.calibration["frame_ttl"]
+        timestamps = placed.timestamps
         kind = TimestampKind.DERIVED
         b.frame_ttl[camera.device_id] = {
-            "counter": counter.device_id, "pulses_per_frame": ppf,
-            "edges": int(counts[-1]), "frames": len(records),
+            "counter": ttl["counter"], "pulses_per_frame": ttl["pulses_per_frame"],
+            "exposure_s": camera.calibration.get("exposure_s"), "frames": len(records),
+            "edges": placed.edges, "first_edge": placed.first_edge,
+            "pre_roll_edges": placed.first_edge - 1,
+            "post_roll_edges": placed.edges - (placed.first_edge + ttl["pulses_per_frame"] * (len(records) - 1)),
+            "missing_frames": placed.missing,
+            "stale_frames": placed.stale,
+            "latency_minus_exposure_s": placed.latency_s,
         }
         b.timing_series(TimeSeries(
             name=f"{name}_receipt_latency", data=receipt - timestamps, unit="s",
             timestamps=timestamps - b.t0,
             description="Receipt time minus exposure time per frame: transfer latency, not drift.",
         ))
-    if camera.sampling_rate_hz and len(records) > 1:
-        index_s = np.arange(len(records)) / camera.sampling_rate_hz
+    start = placed.stale if placed is not None else 0
+    if camera.sampling_rate_hz and len(records) - start > 1:
+        index_s = np.arange(len(records) - start) / camera.sampling_rate_hz
+        exposed = timestamps[start:]
+        origin = (
+            f"frame {start}; the frames before it were exposed before the sequence restarted the camera"
+            if start else "the first frame"
+        )
         b.drift_series(
-            f"{name}_clock_delta", timestamps, index_s - (timestamps - timestamps[0]),
+            f"{name}_clock_delta", exposed, index_s - (exposed - exposed[0]),
             f"Camera clock (frame index / nominal rate) minus host clock ({_KIND[kind]}), "
-            "relative to the first frame.",
+            f"relative to {origin}.",
             nominal_rate_hz=camera.sampling_rate_hz,
         )
     device = b.nwb.create_device(name=camera.device_id, description=f"{camera.device_type} ({camera.file_type})")

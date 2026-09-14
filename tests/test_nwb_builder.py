@@ -30,7 +30,7 @@ camera:
   frame_interval_ms: 20
   frame_ttl:
     counter: ttl
-    pulses_per_frame: 2
+    pulses_per_frame: 1
   output:
     suffix: meso
     file_type: ome.tiff
@@ -39,7 +39,7 @@ camera:
 ttl:
   type: mock_ttl_counter
   camera: camera
-  pulses_per_frame: 2
+  pulses_per_frame: 1
   poll_interval: 0.01
   output:
     suffix: nidaq
@@ -110,7 +110,7 @@ def test_frames_land_on_the_counter_timeline(session, built):
         assert timestamps[0] == pytest.approx(0.0, abs=1e-9)  # t0 is frame 0's first edge
         assert np.all(np.diff(timestamps) >= 0)
         provenance = json.loads(f.scratch["provenance"].data)
-        assert provenance["session_t0_tier"] == "first_counter_edge"
+        assert provenance["session_t0_tier"] == "first_frame_edge"
         assert provenance["raw_format"] == contract.RAW_FORMAT
         timing = f.processing["timing"]
         assert {"camera_clock_delta", "camera_receipt_latency", "treadmill_clock_delta"} <= set(timing.data_interfaces)
@@ -177,7 +177,32 @@ def test_edge_count_far_from_frames_is_fatal(session, tmp_path):
     table = pd.read_csv(csv_path)
     table["count"] //= 2
     table.to_csv(csv_path, index=False)
-    assert any("pulses/frame" in m for m in nwb.check(copy).fatal)
+    assert any("have no exposure edge" in m for m in nwb.check(copy).fatal)
+
+
+def test_idle_edges_around_the_recording_do_not_move_frames(session, built, tmp_path):
+    copy = _copy(session, tmp_path)
+    csv_path = copy / _producer(copy, "ttl")["output_path"]
+    table = pd.read_csv(csv_path)
+    pre, post, period = 7, 5, 0.02  # a free-running camera pulsing before and after the run
+    head = pd.concat([table.iloc[[0]]] * (pre + 1), ignore_index=True)
+    head["t_read_pre"] = head["t_read_post"] = table["t_read_pre"].iloc[0] - period * np.arange(pre + 1, 0, -1)
+    head["count"] = np.arange(pre + 1)
+    tail = pd.concat([table.iloc[[-1]]] * post, ignore_index=True)
+    tail["t_read_pre"] = tail["t_read_post"] = table["t_read_post"].iloc[-1] + period * np.arange(1, post + 1)
+    tail["count"] = table["count"].iloc[-1] + pre + np.arange(1, post + 1)
+    table["count"] += pre
+    pd.concat([head, table, tail], ignore_index=True).to_csv(csv_path, index=False)
+
+    out = nwb.build(copy)
+    with NWBHDF5IO(str(built), "r") as io:
+        expected = io.read().acquisition["camera"].timestamps[:]
+    with NWBHDF5IO(str(out), "r") as io:
+        f = io.read()
+        ttl = json.loads(f.scratch["provenance"].data)["frame_ttl"]["camera"]
+        np.testing.assert_allclose(f.acquisition["camera"].timestamps[:], expected, atol=1e-9)
+    assert (ttl["first_edge"], ttl["pre_roll_edges"], ttl["post_roll_edges"], ttl["missing_frames"],
+            ttl["stale_frames"]) == (pre + 1, pre, post, 0, 0)
 
 
 def test_drift_advisory_is_written_into_the_file(session, tmp_path):

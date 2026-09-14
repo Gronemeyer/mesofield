@@ -65,6 +65,8 @@ class BaseCamera:
     # Cameras start first so they are ready before any trigger fires.
     start_order: ClassVar[int] = 0
     clock_source: ClassVar[str] = "wall_unix_s"
+    # Exposure time in seconds, when the backend reports one.
+    exposure_s = None
     timestamp_kind: ClassVar[TimestampKind] = TimestampKind.RECEIPT
 
     # --- initialisation helper ------------------------------------------
@@ -320,6 +322,8 @@ class BaseCamera:
             # {"counter": <device_id>, "pulses_per_frame": N} when this camera's
             # exposure TTL is wired to an edge counter.
             "frame_ttl": self.cfg.get("frame_ttl"),
+            # Seconds from exposure onset to a complete frame; places frames on TTL edges.
+            "exposure_s": self.exposure_s,
         }
 
     def sidecars(self) -> list:

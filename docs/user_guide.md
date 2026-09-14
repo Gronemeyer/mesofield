@@ -187,21 +187,26 @@ tools read the manifest instead of globbing.
 at the session root. `<session>` is a session directory, or one manifest file
 when a directory holds several runs.
 
-Every stream lands on one timeline. Time zero is the first frame-TTL edge on the
-NI counter when a camera declares one, else the primary camera's first frame,
-else the procedure start. A camera whose exposure-out TTL is wired to the
+Every stream lands on one timeline. Time zero is the exposure edge of the first
+frame of a camera wired to the NI counter, else the primary camera's first
+frame, else the procedure start. A camera whose exposure-out TTL is wired to the
 counter says so in its hardware config, which puts its frames on the counter's
 timeline:
 
 ```json
-"frame_ttl": {"counter": "nidaq", "pulses_per_frame": 2}
+"frame_ttl": {"counter": "nidaq", "pulses_per_frame": 1}
 ```
+
+A free-running camera such as the Dhyana pulses the counter while idle too, and
+a recording can open with frames exposed before it started. The builder places
+frame 0 on the edge that brings the median delay from edge to frame receipt
+closest to the camera's recorded exposure time.
 
 Raw imaging stays where it is and is referenced from the file. Each device's
 clock is compared with the host clock and stored raw under `processing/timing`.
 
 `check` refuses a session with a missing or empty declared file, a stream with
-no NWB mapping, or a frame-TTL count that disagrees with the frame count.
+no NWB mapping, or frames the counter has no exposure edge for.
 Smaller problems (clock drift, a weak time zero, missing species) still build,
 and are written into the file under `scratch/advisories`.
 
