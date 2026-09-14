@@ -92,6 +92,21 @@ def _stringify_meta(meta: Any) -> dict[str, str]:
     return out
 
 
+def _frame_json(meta: Any) -> str:
+    """One frame's metadata as JSON text.
+
+    Writers hold per-frame metadata until the sidecar is written. As text it is
+    invisible to the cyclic garbage collector, whose full passes over hundreds of
+    thousands of per-frame dicts otherwise pause every thread for hundreds of ms.
+    """
+    return json.dumps(meta or {}, cls=CustomJSONEncoder)
+
+
+def _frame_metadata_json(frame_metadatas: "dict[str, list[str]]") -> str:
+    """``{position key: [frame metadata, ...]}`` as JSON, from per-frame JSON text."""
+    return "{" + ", ".join(f"{json.dumps(key)}: [{', '.join(frames)}]" for key, frames in frame_metadatas.items()) + "}"
+
+
 class OMEWriter:
     """OME-TIFF writer backed by the maintained ``ome-writers`` library.
 
@@ -133,7 +148,7 @@ class OMEWriter:
         # position key -> list of per-frame metadata (mirrors _5DWriterBase)
         from collections import defaultdict
 
-        self.frame_metadatas: "defaultdict[str, list]" = defaultdict(list)
+        self.frame_metadatas: "defaultdict[str, list[str]]" = defaultdict(list)
         self._position_key_map: dict[int, str] = {}
 
         # Off by default -- embedding per-frame metadata in the OME-XML does not
@@ -163,7 +178,7 @@ class OMEWriter:
             self._stream.append(frame, frame_metadata=_stringify_meta(meta))
         else:
             self._stream.append(frame)
-        self.frame_metadatas[self._position_key(event)].append(meta or {})
+        self.frame_metadatas[self._position_key(event)].append(_frame_json(meta))
 
     def sequenceFinished(self, seq: Any) -> None:
         # Write the sidecar FIRST: it is the source of truth for per-frame
@@ -200,10 +215,8 @@ class OMEWriter:
 
     def finalize_metadata(self) -> None:
         """Write the per-frame metadata sidecar (mesofield's legacy contract)."""
-        regular_dict = dict(self.frame_metadatas)
-        json_str = json.dumps(regular_dict, indent=4, cls=CustomJSONEncoder)
         with open(self._frame_metadata_filename, "w") as fh:
-            fh.write(json_str)
+            fh.write(_frame_metadata_json(self.frame_metadatas))
 
 
 class NullWriter(OMEWriter):
@@ -221,7 +234,7 @@ class NullWriter(OMEWriter):
 
     def frameReady(self, frame: np.ndarray, event: MDAEvent, meta: Any) -> None:
         # Accumulate metadata like the real path, but write nothing to disk.
-        self.frame_metadatas[self._position_key(event)].append(meta or {})
+        self.frame_metadatas[self._position_key(event)].append(_frame_json(meta))
 
     def sequenceFinished(self, seq: Any) -> None:
         # No stream to close, no sidecar to emit.
@@ -250,7 +263,7 @@ class CV2Writer:
     def __init__(
         self,
         filename: Path | str,
-        fps: int = 30,
+        fps: float = 30,
         fourcc: str | None = None,
         white_level: int | None = None,
     ) -> None:
@@ -277,7 +290,7 @@ class CV2Writer:
 
         self._sequence: Any = None
         self._writers: dict[str, Any] = {}
-        self.frame_metadatas: "defaultdict[str, list]" = defaultdict(list)
+        self.frame_metadatas: "defaultdict[str, list[str]]" = defaultdict(list)
         self._position_key_map: dict[int, str] = {}
 
     # --- MDA signal handlers (connected by name by mda_listeners_connected) ---
@@ -301,7 +314,7 @@ class CV2Writer:
 
         frame = frame_to_uint8(frame, self._white_level)
         writer.write(frame)
-        self.frame_metadatas[key].append(meta or {})
+        self.frame_metadatas[key].append(_frame_json(meta))
 
     def sequenceFinished(self, seq: Any) -> None:
         for writer in self._writers.values():
@@ -328,10 +341,8 @@ class CV2Writer:
         return self._filename
 
     def finalize_metadata(self) -> None:
-        regular_dict = dict(self.frame_metadatas)
-        json_str = json.dumps(regular_dict, indent=4, cls=CustomJSONEncoder)
         with open(self._frame_metadata_filename, "w") as file:
-            file.write(json_str)
+            file.write(_frame_metadata_json(self.frame_metadatas))
 
     # ----- direct (non-MDA) capture-loop interface ----------------------
     def begin(self, width: int, height: int, is_color: bool = True) -> None:
@@ -356,10 +367,10 @@ class CV2Writer:
                 pass
             self._direct_writer = None
 
-        payload: dict[str, Any] = {"frame_metadatas": dict(self.frame_metadatas)}
-        if extra_metadata:
-            payload.update(extra_metadata)
-        json_str = json.dumps(payload, indent=4, cls=CustomJSONEncoder)
+        extra = json.dumps(extra_metadata or {}, cls=CustomJSONEncoder)[1:-1]
         with open(self._frame_metadata_filename, "w") as file:
-            file.write(json_str)
+            file.write(
+                f'{{"frame_metadatas": {_frame_metadata_json(self.frame_metadatas)}'
+                f'{", " + extra if extra else ""}}}'
+            )
  

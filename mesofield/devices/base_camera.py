@@ -188,7 +188,7 @@ class BaseCamera:
 
             return OMEWriter(filename=filename)
         if name == "CV2Writer":
-            fps = int(self.sampling_rate) if self.sampling_rate else 30
+            fps = self.sampling_rate or 30
             fourcc = None
             if isinstance(getattr(self, "cfg", None), dict):
                 fourcc = self.cfg.get("fourcc")

@@ -21,6 +21,7 @@ Lifecycle (subclass hooks shown in **bold**):
 """
 
 import atexit
+import gc
 import importlib.util
 import inspect
 import json
@@ -29,6 +30,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -626,6 +628,10 @@ class Procedure:
             self.start_time = datetime.now(timezone.utc)
             self._install_exit_handlers()
             self.events.procedure_started.emit()
+            # Everything built so far lives for the whole run; frozen, it is skipped
+            # by full garbage collections instead of pausing every thread to rescan it.
+            gc.freeze()
+            self._watch_gc_pauses()
             self.hardware.start_all()
 
             # 6. Subclass post-start hook
@@ -657,6 +663,22 @@ class Procedure:
         self._duration_timer = threading.Timer(duration, self.cleanup)
         self._duration_timer.daemon = True
         self._duration_timer.start()
+
+    #: A garbage collection that holds every thread longer than this is logged.
+    GC_PAUSE_WARN_S = 0.05
+
+    def _watch_gc_pauses(self) -> None:
+        """Log garbage collections long enough to stall acquisition threads."""
+        if self._log_gc_pause not in gc.callbacks:
+            gc.callbacks.append(self._log_gc_pause)
+
+    def _log_gc_pause(self, phase: str, info: dict) -> None:
+        if phase == "start":
+            self._gc_started = time.perf_counter()
+        elif (paused := time.perf_counter() - self._gc_started) > self.GC_PAUSE_WARN_S:
+            self.logger.warning(
+                f"Garbage collection (generation {info['generation']}) paused every thread for {paused * 1e3:.0f} ms"
+            )
 
     def save_data(self) -> None:
         mgr = getattr(self, "data_manager", self.data)
@@ -763,6 +785,7 @@ class Procedure:
             if not self.playback:
                 self.save_data()
                 self._write_acquisition_manifest()
+            gc.unfreeze()
             self.on_finished()
             self.events.procedure_finished.emit()
             # Raws and manifest are on disk; building the NWB takes long enough that it
