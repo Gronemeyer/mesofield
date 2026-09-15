@@ -205,6 +205,20 @@ closest to the camera's recorded exposure time.
 Raw imaging stays where it is and is referenced from the file. Each device's
 clock is compared with the host clock and stored raw under `processing/timing`.
 
+To analyse the raw files without NWB, read `<same name>_aligned_timestamps.csv`,
+written beside the NWB file. It has one row per camera frame, per sample and per
+counter read:
+
+- `stream`: the series name in the NWB file, such as `mesoscope` or `treadmill`.
+- `index`: counts from 0; the frame's position in that camera's file, or the row
+  of that device's CSV.
+- `time_s`: seconds on the NWB timeline, with frame-TTL placement and clock
+  corrections applied.
+
+The raw timestamps are not a substitute: Micro-Manager's `TimeReceivedByCore` is
+local wall-clock time, and counting counter edges from the start does not number
+frames. Stimulus trials and intervals are only in the NWB file.
+
 `check` refuses a session with a missing or empty declared file, a stream with
 no NWB mapping, or frames the counter has no exposure edge for.
 Smaller problems (clock drift, a weak time zero, missing species) still build,

@@ -93,6 +93,10 @@ def test_mouseportal_lands_on_the_host_timeline_through_the_treadmill(tmp_path):
         assert len(f.intervals["inter_trial_intervals"]) == 2
         position = f.processing["behavior"]["Position"]["corridor_position"]
         assert len(position.data) == 362
+        aligned = pd.read_csv(nwb.aligned_timestamps_path(out))
+        np.testing.assert_allclose(
+            aligned.loc[aligned["stream"] == "corridor", "time_s"], position.timestamps[:], atol=1e-6,
+        )
         # Velocity series link the position timestamps instead of copying them.
         assert f.processing["behavior"]["corridor_velocity"].timestamps.name == position.timestamps.name
         assert "TRIAL_START" in list(f.acquisition["mouseportal_events"].data[:])

@@ -83,7 +83,8 @@ def built(session):
 
 
 def _copy(session: Path, tmp_path: Path) -> Path:
-    return Path(shutil.copytree(session, tmp_path / session.name, ignore=shutil.ignore_patterns("*.nwb")))
+    ignore = shutil.ignore_patterns("*.nwb", "*_aligned_timestamps.csv")
+    return Path(shutil.copytree(session, tmp_path / session.name, ignore=ignore))
 
 
 def _manifest(root: Path) -> dict:
@@ -132,6 +133,18 @@ def test_session_skeleton_and_daq_events(session, built):
         timing = f.processing["timing"]
         assert (timing["dataqueue_latency"].data[:] >= 0).all()
         assert (timing["ttl_read_duration"].data[:] >= 0).all()
+
+
+def test_aligned_timestamps_csv_repeats_the_nwb_timeline(built):
+    table = pd.read_csv(nwb.aligned_timestamps_path(built))
+    series = {"camera": "camera", "treadmill": "treadmill_speed", "ttl_edge_count": "ttl_edge_count"}
+    assert set(table["stream"]) == set(series)
+    with NWBHDF5IO(str(built), "r") as io:
+        f = io.read()
+        for stream, name in series.items():
+            rows = table[table["stream"] == stream]
+            assert list(rows["index"]) == list(range(len(rows)))
+            np.testing.assert_allclose(rows["time_s"], f.acquisition[name].timestamps[:], atol=1e-6)
 
 
 def test_built_file_has_no_nwbinspector_errors(built):
@@ -258,7 +271,8 @@ def test_failed_write_leaves_no_file(session, tmp_path, monkeypatch):
     monkeypatch.setattr(nwb.NWBHDF5IO, "write", fail)
     with pytest.raises(RuntimeError):
         nwb.build(copy)
-    assert not list(copy.glob("*.nwb")) and not list(copy.glob(".*.tmp"))
+    assert not list(copy.glob("*.nwb")) and not list(copy.glob("*_aligned_timestamps.csv"))
+    assert not list(copy.glob(".*.tmp"))
 
 
 _STALLED_BUILDER = """

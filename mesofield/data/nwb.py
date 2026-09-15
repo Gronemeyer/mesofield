@@ -4,7 +4,9 @@
 and the files that manifest names -- nothing is globbed and no device, hardware,
 engine or GUI module is imported. :func:`check` runs first and separates fatal
 problems (refuse to build) from advisories (build, and record them in the file).
-Raw imaging is referenced in place via ``external_file``, never embedded.
+Raw imaging is referenced in place via ``external_file``, never embedded, and
+every frame's and sample's time on the session timeline is also written to a CSV
+beside the file, for analysis straight from the raw files.
 
 Every stream lands on one timeline whose zero is the session t0, resolved in
 tiers: the exposure edge of a frame-TTL camera's first frame on an NI counter,
@@ -396,6 +398,7 @@ class _Builder:
         self.session = session
         self.advisories = advisories
         self.frame_ttl: dict[str, dict] = {}
+        self.aligned: dict[str, np.ndarray] = {}
         self.tz = timezone(timedelta(seconds=session.timing["clock_anchor"]["utc_offset_s"]))
         self.placed = {
             camera.device_id: _frame_edges(session, camera, counter)
@@ -419,6 +422,11 @@ class _Builder:
 
     def name(self, producer: ProducerEntry, row: Mapping) -> str:
         return row.name.format(name=producer.calibration.get("name") or producer.device_id)
+
+    def align(self, stream: str, unix_s: np.ndarray) -> np.ndarray:
+        """``unix_s`` on the session timeline, kept as ``stream`` for the aligned timestamps CSV."""
+        self.aligned[stream] = np.asarray(unix_s, dtype=np.float64) - self.t0
+        return self.aligned[stream]
 
     def module(self, name: str, description: str):
         if name not in self.nwb.processing:
@@ -529,17 +537,34 @@ class _Builder:
         ))
 
 
+def aligned_timestamps_path(nwb_path: str | Path) -> Path:
+    """The CSV :func:`build` writes beside ``nwb_path``."""
+    nwb_path = Path(nwb_path)
+    return nwb_path.with_name(f"{nwb_path.stem}_aligned_timestamps.csv")
+
+
+def _aligned_table(aligned: dict[str, np.ndarray]) -> pd.DataFrame:
+    """One row per frame or sample: its stream, its index in the raw file, its session time."""
+    return pd.concat(
+        [pd.DataFrame({"stream": stream, "index": np.arange(len(t)), "time_s": t}) for stream, t in aligned.items()]
+        or [pd.DataFrame(columns=["stream", "index", "time_s"])],
+        ignore_index=True,
+    )
+
+
 def build(target: str | Path) -> Path:
     """Check a session, then write ``sub-*_ses-*_task-*_<start>.nwb`` at its root.
 
-    Raises :class:`BuildRefused` when :func:`check` reports a fatal problem. The
-    file is written to a temporary sibling and moved into place only on success.
+    The same timeline goes to :func:`aligned_timestamps_path` beside it. Raises
+    :class:`BuildRefused` when :func:`check` reports a fatal problem. Each file is
+    written to a temporary sibling and moved into place only on success.
     """
     report = check(target)
     if report.fatal:
         raise BuildRefused(report)
     session = _load(target, Report())
-    nwbfile = _Builder(session, list(report.advisory)).nwbfile()
+    builder = _Builder(session, list(report.advisory))
+    nwbfile = builder.nwbfile()
     identity = session.manifest.session
     stem = f"sub-{identity.subject}_ses-{identity.session}"
     if identity.task:
@@ -548,6 +573,8 @@ def build(target: str | Path) -> Path:
     with atomic_path(out) as tmp:
         with NWBHDF5IO(str(tmp), "w") as io:
             io.write(nwbfile)
+    with atomic_path(aligned_timestamps_path(out)) as tmp:
+        _aligned_table(builder.aligned).to_csv(tmp, index=False, float_format="%.6f")
     return out
 
 
@@ -621,7 +648,7 @@ def _add_camera(b: _Builder, camera: ProducerEntry, row: Mapping) -> None:
     device = b.nwb.create_device(name=camera.device_id, description=f"{camera.device_type} ({camera.file_type})")
     b.nwb.add_acquisition(ImageSeries(
         name=name, format="external", external_file=[camera.output_path],
-        starting_frame=[0], dimension=dimension, timestamps=timestamps - b.t0,
+        starting_frame=[0], dimension=dimension, timestamps=b.align(name, timestamps),
         device=device,
         description=f"Frames referenced in place. Timestamps: {kind.value}, {_KIND[kind]}.",
     ))
@@ -633,14 +660,15 @@ def _add_treadmill(b: _Builder, treadmill: ProducerEntry, row: Mapping) -> None:
         return
     name = b.name(treadmill, row)
     host = table["timestamp"].to_numpy(dtype=np.float64)
+    timeline = b.align(name, host)
     receipt = "Timestamps: receipt, when the host read each serial line."
     b.nwb.add_acquisition(TimeSeries(
         name=f"{name}_speed", data=table["speed"].to_numpy(), unit=row.unit,
-        conversion=row.conversion, timestamps=host - b.t0, description=receipt,
+        conversion=row.conversion, timestamps=timeline, description=receipt,
     ))
     b.nwb.add_acquisition(TimeSeries(
         name=f"{name}_distance", data=table["distance"].to_numpy(), unit="m",
-        conversion=row.conversion, timestamps=host - b.t0, description=receipt,
+        conversion=row.conversion, timestamps=timeline, description=receipt,
     ))
     device_s = table["device_us"].to_numpy(dtype=np.float64) / 1e6
     b.drift_series(
@@ -654,10 +682,11 @@ def _add_samples(b: _Builder, producer: ProducerEntry, row: Mapping) -> None:
     table = _rows(b.session, producer)
     if table.empty:
         return
+    name = b.name(producer, row)
     b.nwb.add_acquisition(TimeSeries(
-        name=b.name(producer, row), data=pd.to_numeric(table["payload"]).to_numpy(),
+        name=name, data=pd.to_numeric(table["payload"]).to_numpy(),
         unit=row.unit, conversion=row.conversion,
-        timestamps=table["timestamp"].to_numpy(dtype=np.float64) - b.t0,
+        timestamps=b.align(name, table["timestamp"].to_numpy()),
         description="Timestamps: receipt, when the host read each sample.",
     ))
 
@@ -679,8 +708,9 @@ def _add_ttl_edges(b: _Builder, counter: ProducerEntry, row: Mapping) -> None:
             timestamps=[trigger - b.t0],
             description="Timestamp: command, when software wrote the start-trigger pulse.",
         ))
+    name = b.name(counter, row)
     b.nwb.add_acquisition(TimeSeries(
-        name=b.name(counter, row), data=counts, unit=row.unit, timestamps=times - b.t0,
+        name=name, data=counts, unit=row.unit, timestamps=b.align(name, times),
         description=(
             "Cumulative rising edges on the NI counter, read once per poll. Timestamps "
             "are read midpoints; edges between two polls are not individually timed."
@@ -728,7 +758,7 @@ def _add_mouseportal(b: _Builder, portal: ProducerEntry, row: Mapping) -> None:
     doc = json.loads(b.session.path(portal.metadata_path).read_text(encoding="utf-8"))
     files = {s.role: b.session.path(s.path) for s in portal.sidecars}
     offset = _mouseportal_offset(b, portal, samples, doc["clock"])
-    shown = samples["flip_timestamp"].fillna(samples["timestamp"]).to_numpy() - offset - b.t0
+    shown = b.align(row.name, samples["flip_timestamp"].fillna(samples["timestamp"]).to_numpy() - offset)
 
     behavior = b.module("behavior", "Behavior recorded by stimulus devices.")
     position = SpatialSeries(
@@ -761,7 +791,8 @@ def _add_mouseportal(b: _Builder, portal: ProducerEntry, row: Mapping) -> None:
     events = pd.read_csv(files["events"])
     if events.empty:
         return
-    events["shown"] = events["flip_timestamp"].fillna(events["timestamp"]) - offset - b.t0
+    shown_events = events["flip_timestamp"].fillna(events["timestamp"]).to_numpy() - offset
+    events["shown"] = b.align(f"{portal.device_id}_events", shown_events)
     b.nwb.add_acquisition(AnnotationSeries(
         name=f"{portal.device_id}_events", data=events["event"].astype(str).tolist(),
         timestamps=events["shown"].to_numpy(),
