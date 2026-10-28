@@ -177,7 +177,8 @@ class MesoEngine(BurstSequencing, MDAEngine):
                 #time.sleep(0.001) #does not seem to optimize performance either way
 
         if self._mmc.isBufferOverflowed():  # pragma: no cover
-            self.logger.warning(f'OVERFLOW MDA: {self._mmc} with {count} events and {remaining} remaining with {self._mmc.getRemainingImageCount()} images in buffer')
+            cam_id = getattr(getattr(self, 'camera', None), 'id', self._mmc)
+            self.logger.warning(f'OVERFLOW MDA: camera {cam_id!r} after {count} images; circular buffer is {self._mmc.getCircularBufferMemoryFootprint()} MB ({self._mmc.getBufferTotalCapacity()} frames)')
             raise MemoryError("Buffer overflowed")
 
         while remaining := self._mmc.getRemainingImageCount():
@@ -277,7 +278,8 @@ class PupilEngine(BurstSequencing, MDAEngine):
                 break
 
         if self._mmc.isBufferOverflowed():  # pragma: no cover
-            self.logger.warning(f'OVERFLOW MDA: {self._mmc} with {count} events and {remaining} remaining with {self._mmc.getRemainingImageCount()} images in buffer')
+            cam_id = getattr(getattr(self, 'camera', None), 'id', self._mmc)
+            self.logger.warning(f'OVERFLOW MDA: camera {cam_id!r} after {count} images; circular buffer is {self._mmc.getCircularBufferMemoryFootprint()} MB ({self._mmc.getBufferTotalCapacity()} frames)')
             raise MemoryError("Buffer overflowed")
 
         while remaining := self._mmc.getRemainingImageCount():
@@ -378,7 +380,8 @@ class DevEngine(BurstSequencing, MDAEngine):
                 break
 
         if self._mmc.isBufferOverflowed():  # pragma: no cover
-            self.logger.warning(f'OVERFLOW MDA: {self._mmc} with {count} events and {remaining} remaining with {self._mmc.getRemainingImageCount()} images in buffer')
+            cam_id = getattr(getattr(self, 'camera', None), 'id', self._mmc)
+            self.logger.warning(f'OVERFLOW MDA: camera {cam_id!r} after {count} images; circular buffer is {self._mmc.getCircularBufferMemoryFootprint()} MB ({self._mmc.getBufferTotalCapacity()} frames)')
             raise MemoryError("Buffer overflowed")
 
         while remaining := self._mmc.getRemainingImageCount():

@@ -19,8 +19,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PyQt6.QtGui import QColor, QPalette
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap
+from PyQt6.QtCore import QPointF, Qt
+from PyQt6.QtWidgets import (
+    QAbstractScrollArea, QAbstractSpinBox, QApplication, QComboBox,
+    QDoubleSpinBox, QLabel, QSpinBox, QWidget,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +361,247 @@ QLabel {{
 # ---------------------------------------------------------------------------
 # Helpers for special widget states
 # ---------------------------------------------------------------------------
+def dim_label(text: str = "", tooltip: str = "", selectable: bool = False) -> QLabel:
+    """A word-wrapped caption in the dim text colour."""
+    label = QLabel(text)
+    label.setWordWrap(True)
+    label.setStyleSheet(f"color: {TEXT_DIM};")
+    if tooltip:
+        label.setToolTip(tooltip)
+    if selectable:
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    return label
+
+
+# ---------------------------------------------------------------------------
+# Form widgets that ignore the scroll wheel
+# ---------------------------------------------------------------------------
+# A combo box or spin box inside a scrolling form is a trap: scrolling the page
+# with the cursor anywhere over one silently changes its value instead of
+# scrolling, and the change is easy to miss. These refuse the wheel entirely.
+#
+# `ignore()` rather than consuming the event matters -- the event then
+# propagates to the enclosing scroll area, so the page still scrolls normally
+# while the cursor passes over a control.
+
+
+class NoScrollComboBox(QComboBox):
+    """A combo box whose value the scroll wheel cannot change."""
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        event.ignore()
+
+
+class NoScrollSpinBox(QSpinBox):
+    """A spin box whose value the scroll wheel cannot change."""
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        event.ignore()
+
+
+class NoScrollDoubleSpinBox(QDoubleSpinBox):
+    """A float spin box whose value the scroll wheel cannot change."""
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        event.ignore()
+
+
+# ---------------------------------------------------------------------------
+# Dark-theme fix for pymmcore-widgets ConfigWizard on Windows
+# ---------------------------------------------------------------------------
+
+def _is_dark_palette(widget: QWidget) -> bool:
+    """Return True if the widget's palette suggests a dark theme."""
+    bg = widget.palette().color(widget.backgroundRole())
+    # Use perceived luminance; a value < 128 indicates a dark background
+    return bg.lightness() < 128
+
+
+_DARK_WIZARD_QSS = """
+/* ---- top-level wizard and every nested widget ---- */
+QWizard, QWizard > QWidget {
+    background-color: #2b2b2b;
+    color: #e0e0e0;
+}
+
+/* ---- wizard-page content area ---- */
+QWizardPage, QWizardPage > QWidget, QWizardPage QFrame {
+    background-color: #2b2b2b;
+    color: #e0e0e0;
+}
+
+/* ---- Modern-style header (title / subtitle banner) ---- */
+QWizard QWidget#qt_wizard_header {
+    background-color: #333333;
+    border-bottom: 1px solid #555;
+}
+
+/* Side widget (step labels panel) */
+QWizard QWidget#qt_wizard_sidebar {
+    background-color: #252525;
+}
+
+QLabel {
+    color: #e0e0e0;
+    background: transparent;
+}
+QComboBox {
+    background-color: #3c3c3c;
+    color: #e0e0e0;
+    border: 1px solid #555;
+    padding: 4px;
+}
+QComboBox QAbstractItemView {
+    background-color: #3c3c3c;
+    color: #e0e0e0;
+    selection-background-color: #0078d4;
+    selection-color: #ffffff;
+}
+QComboBox::drop-down {
+    border-left: 1px solid #555;
+}
+QLineEdit {
+    background-color: #3c3c3c;
+    color: #e0e0e0;
+    border: 1px solid #555;
+    padding: 4px;
+}
+QCheckBox {
+    color: #e0e0e0;
+}
+QCheckBox::indicator {
+    border: 1px solid #888;
+}
+QRadioButton {
+    color: #e0e0e0;
+}
+QPushButton {
+    background-color: #3c3c3c;
+    color: #e0e0e0;
+    border: 1px solid #555;
+    padding: 4px 12px;
+}
+QPushButton:hover {
+    background-color: #4a4a4a;
+}
+QPushButton:pressed {
+    background-color: #555;
+}
+QTableWidget, QTableView, QTreeView {
+    background-color: #2b2b2b;
+    alternate-background-color: #323232;
+    color: #e0e0e0;
+    gridline-color: #555;
+}
+QHeaderView::section {
+    background-color: #3c3c3c;
+    color: #e0e0e0;
+    border: 1px solid #555;
+    padding: 4px;
+}
+QTableWidget::item, QTableView::item, QTreeView::item {
+    color: #e0e0e0;
+}
+QGroupBox {
+    color: #e0e0e0;
+    border: 1px solid #555;
+    margin-top: 8px;
+    padding-top: 8px;
+}
+QGroupBox::title {
+    color: #e0e0e0;
+}
+QSplitter::handle {
+    background-color: #555;
+}
+QFormLayout {
+    background: transparent;
+}
+"""
+
+
+def apply_wizard_dark_fix(wizard) -> None:
+    """Apply a dark-theme stylesheet to the wizard if the system palette is dark.
+
+    The pymmcore-widgets ConfigWizard was designed for light themes.  On
+    Windows 11 with dark mode, Qt applies dark backgrounds to native controls
+    (QComboBox, etc.) but leaves the text colour dark ⇒ invisible text.
+    This function detects a dark palette and overlays a comprehensive QSS fix.
+    """
+    if _is_dark_palette(wizard):
+        wizard.setStyleSheet(_DARK_WIZARD_QSS)
+
+
+# ---------------------------------------------------------------------------
+# Monochrome button glyphs
+# ---------------------------------------------------------------------------
+# Qt's stock icons (SP_DirOpenIcon and friends) are the platform's: full-colour
+# Windows folders and documents, which read as clip-art against this palette
+# and make a considered layout look unfinished. These are drawn in one colour
+# at call time so they inherit the theme instead of fighting it.
+
+def mono_icon(kind: str, color: str = TEXT_DIM, size: int = 16) -> QIcon:
+    """A single-colour glyph: ``folder``, ``file``, ``reveal``, ``play``, ``dots``."""
+    scale = 2  # draw oversized so the glyph stays crisp on HiDPI
+    pixmap = QPixmap(size * scale, size * scale)
+    pixmap.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(1.4 * scale)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    u = size * scale / 16.0  # one unit of a nominal 16x16 grid
+
+    if kind == "folder":
+        painter.drawPolyline([
+            QPointF(2 * u, 13 * u), QPointF(2 * u, 3.5 * u),
+            QPointF(6 * u, 3.5 * u), QPointF(7.4 * u, 5.4 * u),
+            QPointF(14 * u, 5.4 * u), QPointF(14 * u, 13 * u),
+            QPointF(2 * u, 13 * u),
+        ])
+    elif kind == "file":
+        painter.drawPolyline([
+            QPointF(4 * u, 2.5 * u), QPointF(9.5 * u, 2.5 * u),
+            QPointF(12.5 * u, 5.5 * u), QPointF(12.5 * u, 13.5 * u),
+            QPointF(4 * u, 13.5 * u), QPointF(4 * u, 2.5 * u),
+        ])
+        painter.drawPolyline([
+            QPointF(9.3 * u, 2.6 * u), QPointF(9.3 * u, 5.7 * u),
+            QPointF(12.4 * u, 5.7 * u),
+        ])
+    elif kind == "reveal":
+        # "Show me where this lives" -- deliberately NOT a folder, so it never
+        # reads as a second "choose a directory" button.
+        painter.drawPolyline([
+            QPointF(8.5 * u, 3 * u), QPointF(3 * u, 3 * u),
+            QPointF(3 * u, 13 * u), QPointF(13 * u, 13 * u),
+            QPointF(13 * u, 7.5 * u),
+        ])
+        painter.drawLine(QPointF(7.5 * u, 8.5 * u), QPointF(13 * u, 3 * u))
+        painter.drawPolyline([
+            QPointF(9.5 * u, 3 * u), QPointF(13 * u, 3 * u), QPointF(13 * u, 6.5 * u),
+        ])
+    elif kind == "play":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawPolygon([
+            QPointF(4.5 * u, 3 * u), QPointF(12.5 * u, 8 * u),
+            QPointF(4.5 * u, 13 * u),
+        ])
+    elif kind == "dots":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        for cx in (4, 8, 12):
+            painter.drawEllipse(QPointF(cx * u, 8 * u), 1.15 * u, 1.15 * u)
+
+    painter.end()
+    pixmap.setDevicePixelRatio(float(scale))
+    return QIcon(pixmap)
+
+
 def record_button_qss() -> str:
     """QSS for the record button: idle gunmetal → armed bright phosphor.
 
