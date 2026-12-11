@@ -250,7 +250,9 @@ def _frame_edges(session: _Session, camera: ProducerEntry, counter: ProducerEntr
     period = edge_period(counts, times)
 
     def latency(first: int) -> float:
-        return float(np.median(receipt - edge_times_from_polls(counts, times, first + offsets)) - exposure)
+        # Edge numbers count from 1: a candidate at or below 0 has no edge time (a missing edge), not a warning.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return float(np.median(receipt - edge_times_from_polls(counts, times, first + offsets)) - exposure)
 
     first, latency_s = 1, None
     if exposure is not None:
@@ -259,7 +261,8 @@ def _frame_edges(session: _Session, camera: ProducerEntry, counter: ProducerEntr
         latency_s = latency(first)
     last = first + int(offsets[-1])
     missing = max(0, -((first - 1) // ppf)) + max(0, -((int(counts[-1]) - last) // ppf))
-    timestamps = edge_times_from_polls(counts, times, first + offsets)
+    with np.errstate(divide="ignore", invalid="ignore"):          # frames before edge 1 are missing (above)
+        timestamps = edge_times_from_polls(counts, times, first + offsets)
     stale = 0
     if latency_s is not None:
         lag = receipt - timestamps
@@ -283,10 +286,10 @@ def _load(target: str | Path, report: Report) -> Optional[_Session]:
         report.fatal.append(f"unreadable manifest {path}: {exc}")
         return None
     migrate = f"convert it with `{contract.MIGRATE_COMMAND} {path} --assume-tz <zone>`"
-    if manifest.schema_version not in contract.ACCEPTED_SCHEMA_VERSIONS:
+    if not contract.accepts(manifest.schema_version):
         report.fatal.append(
-            f"schema_version {manifest.schema_version} is not one of "
-            f"{sorted(contract.ACCEPTED_SCHEMA_VERSIONS)}; {migrate}"
+            f"schema_version {manifest.schema_version} is not major "
+            f"{contract.ACCEPTED_SCHEMA_MAJOR}; {migrate}"
         )
         return None
     timing = manifest.extra.get(contract.EXTRA_KEY) or {}

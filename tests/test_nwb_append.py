@@ -120,3 +120,28 @@ def test_a_failed_append_leaves_the_original_byte_intact(built, tmp_path, monkey
         Suite2pAppender()([out, _suite2p(tmp_path, n)], image_series="camera")
     assert hashlib.sha256(out.read_bytes()).hexdigest() == before
     assert not list(out.parent.glob(".*.tmp"))
+
+
+def test_mesomap_rows_from_a_later_frame_take_their_own_frame_times(built, tmp_path):
+    """mesomap drops skip_frames leading frames: its rows sit at the timestamps of the frames they name."""
+    out, n = built
+    traces = _mesomap(tmp_path, n)
+    table = pd.read_csv(traces)
+    table.iloc[1:].to_csv(traces, index=False)                 # frames 1 .. n-1, like skip_frames=1
+    MesomapAppender()([out, traces], image_series="camera", **PLANE)
+    with NWBHDF5IO(str(out), "r") as io:
+        f = io.read()
+        frames = f.acquisition["camera"].timestamps[:]
+        series = f.processing["ophys"]["mesomap_fluorescence"]["traces"]
+        np.testing.assert_array_equal(series.timestamps[:], frames[1:])
+        assert series.data.shape == (n - 1, 2)
+
+
+def test_mesomap_rows_outside_the_movie_are_refused(built, tmp_path):
+    out, n = built
+    traces = _mesomap(tmp_path, n)
+    table = pd.read_csv(traces)
+    table["frame"] += 5
+    table.to_csv(traces, index=False)
+    with pytest.raises(ValueError, match="names frames"):
+        MesomapAppender()([out, traces], image_series="camera", **PLANE)

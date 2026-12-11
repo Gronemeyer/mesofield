@@ -15,7 +15,16 @@ mesokit-schema does not model yet ride in ``manifest.extra["mesofield"]``:
     session root.
 """
 
+from mesokit_schema.compat import MAJOR, is_compatible
+
 EXTRA_KEY = "mesofield"
 RAW_FORMAT = 1
-ACCEPTED_SCHEMA_VERSIONS = frozenset({"0.4.0"})
+#: The builder reads every manifest whose ``schema_version`` has this major
+#: (the suite's same-major rule, :mod:`mesokit_schema.compat`).
+ACCEPTED_SCHEMA_MAJOR = MAJOR
 MIGRATE_COMMAND = "mesofield-migrate"
+
+
+def accepts(schema_version: str) -> bool:
+    """True when the builder reads a manifest of *schema_version* (same major as mesokit-schema)."""
+    return is_compatible(schema_version, major=ACCEPTED_SCHEMA_MAJOR)

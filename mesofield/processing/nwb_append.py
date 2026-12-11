@@ -76,6 +76,26 @@ def _frames(nwbfile: NWBFile, image_series: str, rows: int, source: Path):
     return series
 
 
+def _frame_rows(nwbfile: NWBFile, image_series: str, frames: np.ndarray, source: Path):
+    """The image series and the timestamps of the frames a table's rows name.
+
+    A table that covers every frame links the series timestamps. A table that
+    starts later (mesomap drops ``skip_frames`` leading frames) gets the
+    timestamps of its own frame numbers.
+    """
+
+    series = nwbfile.acquisition[image_series]
+    count = len(series.timestamps)
+    if len(frames) == 0 or frames.min() < 0 or frames.max() >= count:
+        raise ValueError(
+            f"{source.name} names frames {frames.min() if len(frames) else '-'}.."
+            f"{frames.max() if len(frames) else '-'} but {image_series} has frames 0..{count - 1}"
+        )
+    if np.array_equal(frames, np.arange(count)):
+        return series, series
+    return series, np.asarray(series.timestamps[:], dtype=float)[frames]
+
+
 def _imaging_plane(nwbfile: NWBFile, series, plane: dict):
     name = f"{series.name}_plane"
     if name in nwbfile.imaging_planes:
@@ -217,7 +237,7 @@ class MesomapAppender(NWBAppender):
         mask = np.load(traces_path.with_suffix(".mask.npy"))
         labels = pd.read_csv(traces_path.with_suffix(".regions.csv")).set_index("acronym")["mask_label"]
         acronyms = [c for c in traces.columns if c != "frame"]
-        series = _frames(nwbfile, image_series, len(traces), traces_path)
+        series, timestamps = _frame_rows(nwbfile, image_series, traces["frame"].to_numpy(int), traces_path)
 
         segmentation = ImageSegmentation(name="mesomap_segmentation")
         regions = segmentation.create_plane_segmentation(
@@ -232,5 +252,5 @@ class MesomapAppender(NWBAppender):
         module.add(Fluorescence(name="mesomap_fluorescence", roi_response_series=RoiResponseSeries(
             name="traces", data=traces[acronyms].to_numpy(float), unit="a.u.",
             rois=regions.create_roi_table_region(description="mesomap regions", region=list(range(len(acronyms)))),
-            timestamps=series, description=f"mesomap region traces from {traces_path.name}.",
+            timestamps=timestamps, description=f"mesomap region traces from {traces_path.name}.",
         )))

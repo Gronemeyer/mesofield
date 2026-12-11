@@ -1,5 +1,5 @@
 {
-  "schema_version": "0.4.0",
+  "schema_version": "1.2.0",
   "mesofield_version": "0.5.0b1.dev13",
   "acquisition_complete": true,
   "started_at": "2026-09-13T21:43:40.130479Z",
