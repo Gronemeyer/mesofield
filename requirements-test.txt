@@ -2,6 +2,7 @@
 pytest
 pytest-qt
 pytest-timeout
+nwbinspector
 coverage
 flake8
 black

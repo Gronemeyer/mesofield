@@ -106,3 +106,44 @@ def rig_remove(name):
         click.secho(str(exc), fg="red")
         raise SystemExit(1)
     click.secho(f"Removed rig {name!r}", fg="green")
+
+
+@rig.command('timing-check')
+@click.argument('experiment', type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option('--duration', default=60, show_default=True, help='Recording length in seconds.')
+@click.option('--session', default='timing', show_default=True, help='Session id for the check recording.')
+@click.option('--baseline', type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help='CSV the measured metrics are appended to (default: rig/timing_baseline.csv).')
+def rig_timing_check(experiment, duration, session, baseline):
+    """Record EXPERIMENT on the rig, build its NWB, and assert the timing bounds.
+
+    Every measured metric is appended to the tracked baseline file. A violated
+    bound is a finding about the rig, and the command exits non-zero.
+    """
+    from mesofield.base import Procedure
+    from mesofield.data import nwb, timing_check
+
+    proc = Procedure(config=str(experiment), session=session, duration=duration)
+    finished = proc.run_until_finished(timeout=duration + 120)
+    proc.config.hardware.shutdown()
+    if not finished or proc.manifest_path is None:
+        click.secho("The recording did not finish; nothing to check.", fg="red")
+        raise SystemExit(1)
+
+    report = nwb.check(proc.manifest_path)
+    for message in report.fatal:
+        click.secho(f"FATAL     {message}", fg="red")
+    for message in report.advisory:
+        click.secho(f"advisory  {message}", fg="yellow")
+    if report.fatal:
+        raise SystemExit(1)
+
+    out = nwb.build(proc.manifest_path)
+    results = timing_check.evaluate(out, "rig")
+    timing_check.append_baseline(baseline or timing_check.DEFAULT_BASELINE, out, results)
+    for r in results:
+        click.secho(f"{'ok  ' if r.ok else 'FAIL'}  {r.metric:<44} {r.value:>12.4f}  {r.limit}",
+                    fg="green" if r.ok else "red")
+    click.echo(f"NWB: {out}")
+    if not all(r.ok for r in results):
+        raise SystemExit(1)

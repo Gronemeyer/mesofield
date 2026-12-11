@@ -196,6 +196,7 @@ class ExperimentConfig(ConfigRegister):
         self.subjects: Dict[str, Dict[str, Any]] = {}
         self.selected_subject: str | None = None
         self.display_keys: List[str] | None = None
+        self._path_stamp: Optional[str] = None
 
         # Register common configuration parameters with defaults and types
         self._register_default_parameters()
@@ -229,6 +230,7 @@ class ExperimentConfig(ConfigRegister):
         self.register("session", "ses", str, "Session identifier", "experiment")
         self.register("task", "task", str, "Task identifier", "experiment")
         self.register("start_on_trigger", False, bool, "Whether to start acquisition on trigger", "hardware")
+        self.register("build_nwb", False, bool, "Build the session NWB in the background after each run", "experiment")
         self.register("duration", 60, int, "Sequence duration in seconds", "experiment")
         self.register("trial_duration", None, int, "Trial duration in seconds", "experiment")
         self.register("led_pattern", ["4", "4"], list, "Arduino LED sequence pattern", "hardware")
@@ -435,6 +437,11 @@ class ExperimentConfig(ConfigRegister):
                 loops = int(camera.sampling_rate * self.sequence_duration)
             except Exception:
                 loops = 5
+            # A secondary camera must outlast the run, which the primary or the duration
+            # cap ends. Cameras run slightly faster than nominal (the rig's within 0.2%),
+            # and a sequence that ends first flushes its writer while others still record.
+            if not camera.is_primary:
+                loops = int(loops * 1.01)
 
         metadata = dict(self.hardware.__dict__)
         metadata["led_sequence"] = self.led_pattern
@@ -584,13 +591,18 @@ class ExperimentConfig(ConfigRegister):
 
         raise ValueError("led_pattern must be a list or a JSON string representing a list")
     
+    def begin_session(self) -> None:
+        """Freeze the timestamp shared by every output path of the next run."""
+        self._path_stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+
     def make_path(self, suffix: str, extension: str, bids_type: Optional[str] = None, create_dir: bool = False):
         """Build a unique BIDS-style output file path.
 
         The returned path follows the layout
         ``<bids_dir>/[<bids_type>/]<timestamp>_sub-<id>_ses-<id>_task-<id>_<suffix>.<ext>``.
-        If a file with that name already exists, ``_<n>`` is appended to keep
-        the path unique.
+        ``<timestamp>`` is the one frozen by :meth:`begin_session`, so every file
+        of a run shares it. If a file with that name already exists, ``_<n>``
+        is appended to keep the path unique.
 
         Args:
             suffix: Trailing tag added to the filename, e.g. ``"images"``.
@@ -610,7 +622,8 @@ class ExperimentConfig(ConfigRegister):
                 # -> 'C:/save_dir/data/sub-001/ses-01/func/'
                 #    '20250110_123456_sub-001_ses-01_task-example_images.jpg'
         """
-        file = f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_sub-{self.subject}_ses-{self.session}_task-{self.task}_{suffix}.{extension}"
+        stamp = self._path_stamp or datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        file = f"{stamp}_sub-{self.subject}_ses-{self.session}_task-{self.task}_{suffix}.{extension}"
 
         if bids_type is None:
             bids_path = self.bids_dir

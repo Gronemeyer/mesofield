@@ -93,6 +93,7 @@ class SubprocessStimulusDevice:
 
         # Per-run state.
         self._config: Any = None
+        self.output_path: Optional[str] = None
         self._process: Optional[SubprocessSupervisor] = None
         self._started: Optional[datetime] = None
         self._stopped: Optional[datetime] = None

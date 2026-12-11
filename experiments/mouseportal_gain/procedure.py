@@ -3,8 +3,7 @@
 mesofield owns the cameras and treadmill and launches MousePortal (the Panda3D
 corridor stimulus) as a subprocess stimulus device. Live treadmill velocity is
 forwarded to MousePortal over UDP; the treadmill ``device_us`` clock ties the
-corridor frames to the camera timeline (see
-``mesofield.datakit.sources.behavior.mouseportal.MousePortalSource``).
+corridor frames to the camera timeline.
 
 The primary widefield camera drives session timing; a duration timer ends the
 run cleanly (the mock camera has no intrinsic finished-signal), matching the

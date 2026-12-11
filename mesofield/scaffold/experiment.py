@@ -116,8 +116,7 @@ def _hardware_yaml_mock() -> str:
         "# wheel, encoder, psychopy, nidaq, mock_wheel, mock_camera.\n"
         "#\n"
         "# Add a lab-specific device by creating devices/<name>.py with a\n"
-        "# DataProducer subclass and a nested `Parser(TimeseriesSource)`,\n"
-        "# then reference its registered `type:` here.\n"
+        "# DataProducer subclass, then reference its registered `type:` here.\n"
         "memory_buffer_size: 1000\n"
         "\n"
         "# Mock encoder so this runs without real hardware.\n"
@@ -293,16 +292,9 @@ def _thermal_example_py() -> str:
         '"""Example custom device: a thermal sensor over USB-serial.\n'
         '\n'
         'This file is the canonical pattern for adding a lab-specific device\n'
-        'to mesofield. One file holds both halves of the contract:\n'
-        '\n'
-        '  - The producer (`ThermalSensor`) writes data during acquisition.\n'
-        '  - The parser (`_ThermalParser`) reads it back during ingest.\n'
-        '\n'
-        'The producer is registered via `@DeviceRegistry.register("thermal")`;\n'
-        'after that the device is referenced in hardware.yaml as\n'
-        '`type: thermal`. The parser is bound to the producer via\n'
-        '`ThermalSensor.Parser = _ThermalParser` so the SOURCE_REGISTRY\n'
-        'resolves it through the producer class.\n'
+        'to mesofield. The producer is registered via\n'
+        '`@DeviceRegistry.register("thermal")`; after that the device is\n'
+        'referenced in hardware.yaml as `type: thermal`.\n'
         '\n'
         'To use:\n'
         '  1. Adapt `parse_line()` for your sensor\'s actual serial protocol.\n'
@@ -322,15 +314,10 @@ def _thermal_example_py() -> str:
         '\n'
         'from __future__ import annotations\n'
         '\n'
-        'from pathlib import Path\n'
         'from typing import Optional, Tuple\n'
-        '\n'
-        'import numpy as np\n'
-        'import pandas as pd\n'
         '\n'
         'from mesofield import DeviceRegistry\n'
         'from mesofield.devices.base import BaseSerialDevice\n'
-        'from mesofield.datakit.sources.register import TimeseriesSource\n'
         '\n'
         '\n'
         '@DeviceRegistry.register("thermal")\n'
@@ -350,23 +337,6 @@ def _thermal_example_py() -> str:
         '        except ValueError:\n'
         '            self.logger.debug("Non-float line: %r", text)\n'
         '            return None\n'
-        '\n'
-        '\n'
-        'class _ThermalParser(TimeseriesSource):\n'
-        '    """Ingest-side parser for ThermalSensor CSV output."""\n'
-        '\n'
-        '    tag = "thermal"\n'
-        '    patterns = ("**/*_thermal.csv",)\n'
-        '\n'
-        '    def build_timeseries(self, path: Path, *, context: SourceContext | None = None):\n'
-        '        df = pd.read_csv(path)\n'
-        '        t = df["timestamp"].to_numpy(dtype=np.float64)\n'
-        '        return t, df, {"source_file": str(path), "n_samples": len(df)}\n'
-        '\n'
-        '\n'
-        '# Bind the parser to the producer so SOURCE_REGISTRY["thermal"]\n'
-        '# resolves through ThermalSensor.Parser.\n'
-        'ThermalSensor.Parser = _ThermalParser\n'
     )
 
 
@@ -394,7 +364,6 @@ def _readme(protocol: str, dir_name: str) -> str:
         "\n"
         f"The acquisition writes a per-session BIDS layout under `data/sub-SUBJ01/ses-01/`,\n"
         "with an `AcquisitionManifest` (`manifest.json`) at the session root.\n"
-        "Datakit ingests by reading the manifest -- no globbing of filenames.\n"
         "\n"
         "## Customizing\n"
         "\n"

@@ -66,7 +66,6 @@ def main() -> int:
     print(f"\nAcquisition complete.")
     print(f"  Session dir: {session_dir}")
     print(f"  Manifest:    {session_dir / 'manifest.json'}")
-    print(f"\nNext: python load_dataset.py")
     return 0
 
 

@@ -1,22 +1,23 @@
-"""Data-management units: DataPaths layout + DataSaver outputs.
+"""Data-management units: DataPaths layout + DataSaver/DataManager outputs.
 
 The integrated outcomes (per-device files, manifest, writer dispatch) are
 covered by ``test_workflow`` and ``test_pipeline``. This module unit-tests the
 pieces those don't isolate: the BIDS path layout ``DataPaths.build`` produces,
-and ``DataSaver.save_queue``'s dict-payload column fan-out.
+and the column layout of the streamed ``dataqueue.csv``.
 """
 
 from __future__ import annotations
 
 import csv
-from datetime import datetime
+import json
 
 import pytest
 
 # Register mock device types for the hardware_yaml fixture.
 import mesofield.devices.mocks  # noqa: F401
 from mesofield.config import ExperimentConfig
-from mesofield.data.manager import DataPaths, DataSaver
+from mesofield.data.manager import DataManager, DataPaths, DataSaver
+from mesofield.signals import DeviceSignals
 
 
 # --------------------------------------------------------------------------- #
@@ -41,7 +42,71 @@ def test_datapaths_build_bids_layout(experiment_config, tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# DataSaver.save_queue -- dict payload fan-out
+# DataManager queue logger -- streamed dataqueue.csv
+# --------------------------------------------------------------------------- #
+class _Producer:
+    def __init__(self, device_id, schema=None):
+        self.device_id = device_id
+        self.dataqueue_payload_schema = schema
+        self.signals = DeviceSignals()
+
+
+def _read(path):
+    with open(path, newline="") as fh:
+        return list(csv.reader(fh))
+
+
+def test_queue_logger_fans_declared_dict_payloads_to_columns(tmp_path):
+    wheel = _Producer("wheel")
+    treadmill = _Producer("treadmill", {
+        "payload_format": "dict",
+        "payload_fields": {"distance": "float", "speed": "float"},
+    })
+    camera = _Producer("camera")
+    dm = DataManager()
+    for dev in (wheel, treadmill, camera):
+        dm.register_hardware_device(dev)
+
+    out = tmp_path / "queue.csv"
+    dm.start_queue_logger(str(out))
+    wheel.signals.data.emit(5, None)
+    treadmill.signals.data.emit({"distance": 1.5, "speed": 2.0}, 1234)
+    camera.signals.data.emit({"frame_index": 0}, None)
+    dm.stop_queue_logger()
+
+    table = _read(out)
+    assert table[0] == [
+        "push_unix_s", "pop_unix_s", "queue_latency_s", "device_ts", "device_id",
+        "payload", "distance", "speed",
+    ]
+    by_device = {r[4]: r for r in table[1:]}
+    # Scalar payload sits in the payload column; dict columns blank.
+    assert by_device["wheel"][5:] == ["5", "", ""]
+    # Declared dict payload fans out; the payload column is blank.
+    assert by_device["treadmill"][3] == "1234"
+    assert by_device["treadmill"][5:] == ["", "1.5", "2.0"]
+    # An undeclared dict payload stays whole in the payload column.
+    assert json.loads(by_device["camera"][5]) == {"frame_index": 0}
+
+
+def test_queue_logger_without_dict_schemas_has_single_payload_column(tmp_path):
+    wheel = _Producer("wheel")
+    dm = DataManager()
+    dm.register_hardware_device(wheel)
+
+    out = tmp_path / "queue.csv"
+    dm.start_queue_logger(str(out))
+    wheel.signals.data.emit(3, None)
+    wheel.signals.data.emit(4, None)
+    dm.stop_queue_logger()
+
+    table = _read(out)
+    assert table[0] == ["push_unix_s", "pop_unix_s", "queue_latency_s", "device_ts", "device_id", "payload"]
+    assert [r[5] for r in table[1:]] == ["3", "4"]
+
+
+# --------------------------------------------------------------------------- #
+# DataSaver.configuration + save_timestamps
 # --------------------------------------------------------------------------- #
 @pytest.fixture
 def saver(tmp_path):
@@ -50,48 +115,6 @@ def saver(tmp_path):
     return DataSaver(cfg)
 
 
-def _read(path):
-    with open(path, newline="") as fh:
-        return list(csv.reader(fh))
-
-
-def test_save_queue_fans_dict_payloads_to_columns(saver, tmp_path):
-    ts = datetime.now().isoformat()
-    rows = [
-        [0.0, ts, None, "wheel", 5],                              # scalar payload
-        [0.1, ts, 1234, "treadmill", {"distance": 1.5, "speed": 2.0}],  # dict
-    ]
-    out = tmp_path / "queue.csv"
-    saver.save_queue(rows, str(out))
-
-    table = _read(out)
-    header = table[0]
-    assert header == [
-        "queue_elapsed", "packet_ts", "device_ts", "device_id",
-        "payload", "distance", "speed",
-    ]
-    by_device = {r[3]: r for r in table[1:]}
-    # Scalar payload sits in the payload column; dict columns blank.
-    assert by_device["wheel"][4] == "5"
-    assert by_device["wheel"][5:] == ["", ""]
-    # Dict payload fans out; the payload column is blank.
-    assert by_device["treadmill"][4] == ""
-    assert by_device["treadmill"][5:] == ["1.5", "2.0"]
-
-
-def test_save_queue_scalar_only_has_single_payload_column(saver, tmp_path):
-    rows = [[0.0, "t", None, "wheel", 3], [0.1, "t", None, "wheel", 4]]
-    out = tmp_path / "queue.csv"
-    saver.save_queue(rows, str(out))
-
-    table = _read(out)
-    assert table[0] == ["queue_elapsed", "packet_ts", "device_ts", "device_id", "payload"]
-    assert [r[4] for r in table[1:]] == ["3", "4"]
-
-
-# --------------------------------------------------------------------------- #
-# DataSaver.configuration + save_timestamps
-# --------------------------------------------------------------------------- #
 def test_configuration_writes_parameter_value_csv(saver):
     saver.cfg.set("subject", "M99")
     saver.configuration()

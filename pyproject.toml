@@ -35,7 +35,7 @@ dependencies = [
     "loguru",
     "markdown-it-py",
     "matplotlib",
-    "mesokit-schema",
+    "mesokit-schema>=1.2,<2",
     "nidaqmx",
     "numpy",
     "packaging",
@@ -49,6 +49,7 @@ dependencies = [
     "pymmcore",
     "pymmcore-plus",
     "pymmcore-widgets",
+    "pynwb",
     "PyQt6",
     "PyQt6-Qt6",
     "PyQt6_sip",
@@ -76,6 +77,8 @@ test = [
     "pytest-qt",
     "pytest-timeout",
     "pytest-mock",
+    "nwbinspector",
+    "nbmake",
     "coverage",
     "flake8",
     "black",
@@ -94,6 +97,7 @@ docs = [
 
 [project.scripts]
 mesofield = "mesofield.cli:cli"
+mesofield-migrate = "mesofield.migrate.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Gronemeyer/mesofield/"

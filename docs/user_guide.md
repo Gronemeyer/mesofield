@@ -160,6 +160,7 @@ After a run, your experiment directory looks like:
                     *_meso_frame_metadata.json
                 beh/
                     *_wheel.csv
+                    *_dataqueue.csv   # every device sample, in arrival order
 ```
 
 Each producer's `output.bids_type` in `hardware.yaml` decides its
@@ -169,10 +170,68 @@ directory. Filenames are
 `manifest.json` already exists, the new one is written with a timestamp
 prefix rather than overwriting.
 
+`*_dataqueue.csv` is streamed during the run rather than written at the end.
+It survives a hard kill (`taskkill /F`, a crash) up to its last flush, losing
+at most the final 100 rows or 500 ms. Ctrl-C and closing the window still
+finish the run normally and write everything else.
+
 The `manifest.json` is a typed `AcquisitionManifest` (from
 `mesokit-schema`) describing every producer, its output path, its
 metadata sidecar, and any calibration constants. Downstream analysis
 tools read the manifest instead of globbing.
+
+## Building an NWB file
+
+`mesofield nwb check <session>` validates a session against its manifest, and
+`mesofield nwb build <session>` writes `sub-<id>_ses-<id>_task-<id>_<start>.nwb`
+at the session root. `<session>` is a session directory, or one manifest file
+when a directory holds several runs.
+
+Every stream lands on one timeline. Time zero is the exposure edge of the first
+frame of a camera wired to the NI counter, else the primary camera's first
+frame, else the procedure start. A camera whose exposure-out TTL is wired to the
+counter says so in its hardware config, which puts its frames on the counter's
+timeline:
+
+```json
+"frame_ttl": {"counter": "nidaq", "pulses_per_frame": 1}
+```
+
+A free-running camera such as the Dhyana pulses the counter while idle too, and
+a recording can open with frames exposed before it started. The builder places
+frame 0 on the edge that brings the median delay from edge to frame receipt
+closest to the camera's recorded exposure time.
+
+Raw imaging stays where it is and is referenced from the file. Each device's
+clock is compared with the host clock and stored raw under `processing/timing`.
+
+To analyse the raw files without NWB, read `<same name>_aligned_timestamps.csv`,
+written beside the NWB file. It has one row per camera frame, per sample and per
+counter read:
+
+- `stream`: the series name in the NWB file, such as `mesoscope` or `treadmill`.
+- `index`: counts from 0; the frame's position in that camera's file, or the row
+  of that device's CSV.
+- `time_s`: seconds on the NWB timeline, with frame-TTL placement and clock
+  corrections applied.
+
+The raw timestamps are not a substitute: Micro-Manager's `TimeReceivedByCore` is
+local wall-clock time, and counting counter edges from the start does not number
+frames. Stimulus trials and intervals are only in the NWB file.
+
+`check` refuses a session with a missing or empty declared file, a stream with
+no NWB mapping, or frames the counter has no exposure edge for.
+Smaller problems (clock drift, a weak time zero, missing species) still build,
+and are written into the file under `scratch/advisories`.
+
+Set `"build_nwb": true` in the `Configuration` block of `experiment.json` to
+build each session's NWB in the background once the run has saved; the
+builder's output lands in `nwb_build.log` beside the manifest.
+
+`mesofield rig timing-check <experiment.json>` records a short session on the
+rig, builds it, holds it to `mesofield/data/timing_bounds.yaml`, and appends the
+measured values to `rig/timing_baseline.csv`. Run it before releases and after
+any hardware change.
 
 ## Embedded IPython console
 

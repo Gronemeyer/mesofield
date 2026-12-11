@@ -1,0 +1,16 @@
+Parameter,Value
+subject,GOLD
+session,01
+task,timing
+start_on_trigger,False
+duration,10
+trial_duration,
+led_pattern,"['4', '4']"
+psychopy_filename,experiment.py
+psychopy,{}
+mouseportal,{}
+experimenter,golden
+protocol,TIMING_GOLDEN
+sex,U
+species,Mus musculus
+DOB,2024-01-01

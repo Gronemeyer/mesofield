@@ -150,9 +150,6 @@ def _run_apidoc(_app) -> None:
     excludes = [
         str(src_dir / "_version.py"),
         str(src_dir / "__main__.py"),
-        str(src_dir / "datakit" / "_version.py"),
-        str(src_dir / "datakit" / "__main__.py"),
-        str(src_dir / "datakit" / "_utils"),
     ]
     apidoc.main(
         [

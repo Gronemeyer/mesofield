@@ -9,7 +9,6 @@ under an hour.
 Mesofield ships the full pipeline in one package:
 
 - The acquisition layer (the `Procedure` class, hardware devices)
-- The ingest layer (`mesofield.datakit`, formerly the separate `datakit` package)
 - The processing layer (`mesofield.processing`, wrappers for DLC, mesomap, lab pipelines)
 - The shared schema (`mesokit-schema`) is a direct dependency
 
@@ -127,14 +126,12 @@ plus the `mock_wheel` and `mock_camera` examples.
 ## 6. Add a lab-specific device
 
 The scaffold ships `devices/thermal_example.py` as a working template.
-The pattern: one Python file with both halves of the contract — the
-producer (what writes data) and the parser (what reads it back).
+The pattern: one Python file holding a registered producer.
 
 ```python
 # devices/thermal_example.py
 from mesofield import DeviceRegistry
 from mesofield.devices.base import BaseSerialDevice
-from mesofield.datakit.sources.register import TimeseriesSource
 
 
 @DeviceRegistry.register("thermal")
@@ -145,19 +142,6 @@ class ThermalSensor(BaseSerialDevice):
 
     def parse_line(self, line):
         return float(line), None  # (payload, timestamp_or_None)
-
-
-class _ThermalParser(TimeseriesSource):
-    tag = "thermal"
-    patterns = ("**/*_thermal.csv",)
-
-    def build_timeseries(self, path, *, context=None):
-        df = pd.read_csv(path)
-        return df["timestamp"].to_numpy(), df, {"source_file": str(path)}
-
-
-# Bind parser to producer so manifest-driven dispatch finds it.
-ThermalSensor.Parser = _ThermalParser
 ```
 
 In `procedure.py`, import the module to trigger registration:
@@ -180,44 +164,9 @@ thermal:
 ```
 
 Re-run `python procedure.py`. The manifest now includes a third
-producer for the thermal sensor; the parser is automatically reached
-via `ThermalSensor.Parser` when ingest runs.
+producer for the thermal sensor.
 
-## 7. Ingest into a dataset
-
-```python
-from mesofield.datakit import Dataset
-ds = Dataset.from_directory("./")
-ds.save("processed/dataset.h5")
-```
-
-`from_directory` walks `data/` and reads the manifests; `save` writes
-the materialized DataFrame to the path you give it — HDF5 for an
-`.h5`/`.hdf5` suffix (or `format="hdf5"`), pickle otherwise. The frame
-has a `(Subject, Session, Task)` MultiIndex and `(Source, Signal)`
-columns.
-
-The same thing from the command line, which defaults the output to
-`<experiment>/processed/YYMMDD_dataset_mvp.h5`:
-
-```sh
-mesofield datakit build ./ --progress
-mesofield datakit explore ./processed/251203_dataset_mvp.h5
-```
-
-## 8. Analyze with databench (optional)
-
-```sh
-pip install databench
-```
-
-```python
-from databench import Project
-proj = Project(dataset="processed/dataset.h5")
-session = proj.session(subject="SUBJ01", session="01", task="demo")
-```
-
-## 9. Intermediate processing (DLC, mesomap, custom)
+## 7. Intermediate processing (DLC, mesomap, custom)
 
 For any file-to-file transformation between acquisition and ingest:
 
@@ -245,7 +194,6 @@ provenance chain extends past acquisition.
 
 - `mesofield.base.Procedure` — orchestrates a run (lifecycle, manifest)
 - `mesofield.devices.base.BaseDataProducer` / `BaseSerialDevice` — start here for new devices
-- `mesofield.datakit.sources.register.TimeseriesSource` — start here for new parsers
 - `mesofield.processing.ProcessorRunner` — start here for intermediate processing
 - `mesokit_schema` — the manifests themselves; you rarely import these directly
 

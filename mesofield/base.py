@@ -20,12 +20,17 @@ Lifecycle (subclass hooks shown in **bold**):
 8. ``save_data`` + cleanup
 """
 
+import atexit
+import gc
 import importlib.util
 import inspect
 import json
 import os
+import signal
+import subprocess
 import sys
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,6 +56,34 @@ except Exception:  # pragma: no cover
     _MESOFIELD_VERSION = "0.0.0+unknown"
 from mesofield.hardware import HardwareManager
 from mesofield.utils._logger import get_logger, hyperlink
+from mesofield import clock
+from mesofield.data import contract
+from mesofield.utils.atomic import atomic_write_text
+
+
+def _exit_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def spawn_nwb_build(manifest_path: Path) -> subprocess.Popen:
+    """Build a session's NWB file in a detached process; its output goes to ``nwb_build.log``.
+
+    Runs ``sys.executable -m mesofield`` so the child uses this interpreter even when
+    the environment's scripts are not on ``PATH``.
+    """
+    session_root = Path(manifest_path).parent
+    detached = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+    with open(session_root / "nwb_build.log", "ab") as log:
+        return subprocess.Popen(
+            [sys.executable, "-m", "mesofield", "nwb", "build", str(manifest_path)],
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            cwd=session_root,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            creationflags=detached,
+            start_new_session=sys.platform != "win32",
+        )
 
 
 def processor(*, camera: str, plot: bool = False, **plot_kwargs: Any):
@@ -237,6 +270,9 @@ class Procedure:
 
         self.start_time: Optional[datetime] = None
         self.stopped_time: Optional[datetime] = None
+        # The AcquisitionManifest written by the latest run, and its background NWB build.
+        self.manifest_path: Optional[Path] = None
+        self.nwb_build: Optional[subprocess.Popen] = None
 
         self.logger = get_logger(f"PROCEDURE.{self.protocol}")
         self.logger.info(f"Initialized procedure: {self.protocol}")
@@ -256,7 +292,7 @@ class Procedure:
 
     @property
     def paths(self):
-        return self.data.base.read('datapaths')
+        return self.data.save.paths
 
     @property
     def hardware(self) -> HardwareManager:
@@ -563,7 +599,9 @@ class Procedure:
         self._cleanup_started = False
         self._finished_event.clear()
 
-        # 1. DataManager / queue logger setup
+        # 1. Fresh clock anchor and shared path stamp, then DataManager / queue logger
+        clock.reanchor()
+        self.config.begin_session()
         self.data.setup(self.config)
         if not self.data.devices:
             self.data.register_devices(self.config.hardware.devices.values())
@@ -588,7 +626,12 @@ class Procedure:
 
             # 5. Start everything
             self.start_time = datetime.now(timezone.utc)
+            self._install_exit_handlers()
             self.events.procedure_started.emit()
+            # Everything built so far lives for the whole run; frozen, it is skipped
+            # by full garbage collections instead of pausing every thread to rescan it.
+            gc.freeze()
+            self._watch_gc_pauses()
             self.hardware.start_all()
 
             # 6. Subclass post-start hook
@@ -620,6 +663,22 @@ class Procedure:
         self._duration_timer = threading.Timer(duration, self.cleanup)
         self._duration_timer.daemon = True
         self._duration_timer.start()
+
+    #: A garbage collection that holds every thread longer than this is logged.
+    GC_PAUSE_WARN_S = 0.05
+
+    def _watch_gc_pauses(self) -> None:
+        """Log garbage collections long enough to stall acquisition threads."""
+        if self._log_gc_pause not in gc.callbacks:
+            gc.callbacks.append(self._log_gc_pause)
+
+    def _log_gc_pause(self, phase: str, info: dict) -> None:
+        if phase == "start":
+            self._gc_started = time.perf_counter()
+        elif (paused := time.perf_counter() - self._gc_started) > self.GC_PAUSE_WARN_S:
+            self.logger.warning(
+                f"Garbage collection (generation {info['generation']}) paused every thread for {paused * 1e3:.0f} ms"
+            )
 
     def save_data(self) -> None:
         mgr = getattr(self, "data_manager", self.data)
@@ -726,8 +785,15 @@ class Procedure:
             if not self.playback:
                 self.save_data()
                 self._write_acquisition_manifest()
+            gc.unfreeze()
+            if self._log_gc_pause in gc.callbacks:
+                gc.callbacks.remove(self._log_gc_pause)
             self.on_finished()
             self.events.procedure_finished.emit()
+            # Raws and manifest are on disk; building the NWB takes long enough that it
+            # must never hold up teardown.
+            if not self.playback and self.config.get("build_nwb") and self.manifest_path:
+                self.nwb_build = spawn_nwb_build(self.manifest_path)
         except Exception as e:
             self.logger.error(f"Error during cleanup: {e}")
             self.events.procedure_error.emit(str(e))
@@ -737,9 +803,61 @@ class Procedure:
             # event directly here keeps `run_until_finished` working in
             # headless contexts (tests, CLI smoke runs, batch scripts).
             self._finished_event.set()
+            atexit.unregister(self._cleanup_at_exit)
+
+    def _install_exit_handlers(self) -> None:
+        """Save the run if the interpreter exits while it is still recording.
+
+        Covers Ctrl-C and SIGTERM; closing the GUI window is handled by the
+        window. A hard kill (``taskkill /F``, a driver segfault) runs no Python
+        at all -- the dataqueue's periodic flush is what survives that.
+        """
+        atexit.register(self._cleanup_at_exit)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, _exit_on_signal)
+
+    def _cleanup_at_exit(self) -> None:
+        if self.is_running:
+            self.cleanup()
 
     # ------------------------------------------------------------------
     # Acquisition manifest (mesokit-schema contract)
+
+    def _time_basis(self, device: Any) -> TimeBasis:
+        """TimeBasis for a producer's recorded timestamps.
+
+        Host streams are Unix seconds. Micro-Manager's ``TimeReceivedByCore`` is
+        naive local time: read as UTC, adding ``known_offset_s`` gives Unix seconds.
+        """
+        source = getattr(device, "clock_source", "wall_unix_s")
+        if source == "micromanager_core":
+            return TimeBasis(clock_source=source, known_offset_s=-clock.anchor()["utc_offset_s"])
+        return TimeBasis(clock_source=source, epoch_unix_s=0.0 if source == "wall_unix_s" else None)
+
+    def _timing_extra(self, relativise) -> Dict[str, Any]:
+        """The ``extra["mesofield"]`` block described in :mod:`mesofield.data.contract`."""
+        paths = self.data.save.paths
+        session_files = {
+            "configuration": paths.configuration,
+            "timestamps": paths.timestamps,
+            "dataqueue": paths.queue,
+            "notes": paths.notes,
+        }
+        return {
+            "raw_format": contract.RAW_FORMAT,
+            "clock_anchor": clock.anchor(),
+            "primary_device": self.hardware.primary.device_id,
+            "streams": {
+                device_id: device.timing_metadata()
+                for device_id, device in self.config.hardware.devices.items()
+                if hasattr(device, "timing_metadata")
+            },
+            "session_files": {
+                name: relativise(path)
+                for name, path in session_files.items()
+                if os.path.exists(path)
+            },
+        }
 
     def manifest_extra(self) -> Dict[str, Any]:
         """Override to inject extra session-level metadata into the
@@ -763,21 +881,19 @@ class Procedure:
         def _relativise(p: Any) -> Optional[str]:
             """Session-root-relative POSIX path, as the schema requires.
 
-            Always POSIX-separated: the manifest is a cross-platform contract,
-            and consumers split on `/`. A path outside the session root cannot
-            be expressed as a relative one, and emitting the absolute path
-            instead would be silently misread as relative downstream -- so it
-            raises rather than writing a value no consumer can resolve.
+            A path outside the session root is kept absolute with a warning;
+            raising here, mid-teardown, would lose the whole manifest.
             """
             if not p:
                 return None
             try:
                 return Path(p).resolve().relative_to(session_root.resolve()).as_posix()
-            except ValueError as exc:
-                raise ValueError(
-                    f"Device output {p!r} is outside the session root {session_root}; "
-                    "cannot record it in the acquisition manifest."
-                ) from exc
+            except ValueError:
+                self.logger.warning(
+                    f"Output {p!r} is outside the session root {session_root}; "
+                    "recording its absolute path in the manifest."
+                )
+                return Path(p).resolve().as_posix()
 
         def _coerce_sidecars(raw) -> list[SidecarEntry]:
             out: list[SidecarEntry] = []
@@ -803,7 +919,8 @@ class Procedure:
         producers: list[ProducerEntry] = []
         for device_id, device in self.config.hardware.devices.items():
             output_path = getattr(device, "output_path", None)
-            if not output_path:
+            # A stimulus device disabled for this task wrote nothing.
+            if not output_path or getattr(device, "enabled", True) is False:
                 continue
             sidecars_method = getattr(device, "sidecars", None)
             sidecar_list = sidecars_method() if callable(sidecars_method) else []
@@ -818,9 +935,7 @@ class Procedure:
                     output_path=_relativise(output_path),
                     metadata_path=_relativise(getattr(device, "metadata_path", None)),
                     sampling_rate_hz=getattr(device, "sampling_rate", None) or None,
-                    time_basis=TimeBasis(
-                        clock_source=getattr(device, "clock_source", "wall_unix_s"),
-                    ),
+                    time_basis=self._time_basis(device),
                     calibration=dict(getattr(device, "calibration", {}) or {}),
                     sidecars=_coerce_sidecars(sidecar_list),
                     dataqueue_schema=_coerce_dataqueue_schema(dq_schema_raw),
@@ -840,13 +955,14 @@ class Procedure:
                 protocol=self.protocol,
             ),
             producers=producers,
-            extra=self.manifest_extra(),
+            extra={contract.EXTRA_KEY: self._timing_extra(_relativise), **self.manifest_extra()},
         )
         out = session_root / "manifest.json"
         if out.exists():
             stamp = (self.stopped_time or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
             out = session_root / f"{stamp}_manifest.json"
-        manifest.write(out)
+        atomic_write_text(out, manifest.to_json())
+        self.manifest_path = out
         self.logger.info(f"Wrote AcquisitionManifest {hyperlink(out, 'AcquisitionManifest')}")
 
     # ------------------------------------------------------------------

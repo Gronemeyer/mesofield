@@ -24,6 +24,22 @@ MicroManager device configuration is necessary to get started.
 
 ---
 
+## The suite (v1)
+
+mesofield collects; its NWB builder turns a session into one NWB file. mesofield 1.x works with mesokit-schema, mesomap and datakit 1.x.
+
+```bash
+mesofield synth exp/ --sessions 2          # a synthetic session with a known truth (no rig)
+mesofield describe exp/data/sub-SYN01/ses-01
+mesofield nwb build exp/data/sub-SYN01/ses-01
+```
+
+- Workflow on a small sample: [`notebooks/workflow.ipynb`](notebooks/workflow.ipynb) (CI runs it with `pytest --nbmake notebooks/`).
+- Public API, generated from the docstrings: [`API.md`](API.md).
+- All stages and the version rule: [mesokit-schema, "The suite (v1)"](https://github.com/Gronemeyer/mesokit-schema#the-suite-v1).
+- Install the suite in one environment: `conda env create -f mesofield.yml` (datakit and mesomap come from their git tags: the PyPI name `datakit` belongs to another project, and mesomap is private).
+
+
 ## Documentation
 
 Documentation lives at **[gronemeyer.github.io/mesofield](https://gronemeyer.github.io/mesofield/)**
@@ -82,7 +98,7 @@ Beyond acquisition, the CLI is grouped by task — run `mesofield <group> --help
 | --- | --- |
 | `mesofield launch \| init \| playback \| viewer` | acquisition workflow |
 | `mesofield rig ...` | manage this machine's canonical `hardware.yaml` rigs |
-| `mesofield datakit ...` | build, explore, profile, and inspect datasets |
+| `mesofield nwb ...` | check sessions and build analysis-ready NWB files |
 | `mesofield process ...` | batch-process and convert recorded data |
 | `mesofield tools ...` | setup, export, and diagnostic utilities |
 

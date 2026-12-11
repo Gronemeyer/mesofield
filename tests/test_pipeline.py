@@ -1,4 +1,4 @@
-"""End-to-end smoke test of the mesofield acquire -> ingest -> consume
+"""End-to-end smoke test of the mesofield acquire -> process -> read
 pipeline, glued together by the shared mesokit-schema contract.
 
 What this script does:
@@ -17,28 +17,19 @@ What this script does:
        a ``mock_regional_means.process.json`` ProcessingManifest
        beside it -- closing the provenance chain past acquisition.
 
-    3. mesofield.datakit (ingest)
-       The inline ingester reads BOTH manifests, parses each declared
-       file (CSV, frame-metadata JSON, processed CSV), builds a
-       (Subject, Session, Task) MultiIndex DataFrame with
-       (Source, Signal) columns, and emits a DatasetManifest plus
-       ``data.pkl``. ``upstream_acquisition_hash`` chains the
-       dataset back to the acquisition.
-
-    4. mesofield.datakit (consumer)
-       Loads the pickle back via ``mesofield.datakit.load_dataset`` and
-       sanity-checks the dataset shape. This is the role the separate
-       ``databench`` package used to fill; the loader now lives in
-       ``mesofield.datakit`` so no separate install is needed.
+    3. Manifest-driven read
+       An inline reader loads BOTH manifests, refuses incompatible or
+       incomplete ones, and reads every declared file (CSV,
+       frame-metadata JSON, processed CSV) straight from disk.
 
 The script then runs an explicit **checks suite**: positive assertions
 across the contract (manifest round-trips, content-hash chain through
-acquisition AND processing, dataset shape, time-basis sanity,
+acquisition AND processing, raw-file shape, time-basis sanity,
 calibration preservation) and **negative tests** that prove each
-fence in the schema and ingester actually catches misbehavior
-(tampered pickle, mutated manifest, forged schema_version, premature
-acquisition, unknown fields, missing producer files, tampered
-processing input).
+fence in the schema and reader actually catches misbehavior
+(tampered inputs, mutated manifest, forged schema_version, premature
+acquisition, unknown fields, missing producer files, forged processing
+provenance, unknown file types).
 
 Run with the ``mesofield`` conda env so all three repos plus pydantic
 are available::
@@ -54,7 +45,6 @@ import sys
 import tempfile
 import traceback
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -67,29 +57,14 @@ from pydantic import ValidationError
 from mesokit_schema import (
     SCHEMA_VERSION,
     AcquisitionManifest,
-    DatasetManifest,
-    InputRef,
     ProcessingManifest,
     ProducerEntry,
-    SourceVersion,
-    TimeBasis,
 )
 from mesokit_schema.dataset import hash_file
 
 # --- mesofield (producer + processing) -------------------------------------
 from mesofield.base import load_procedure
 from mesofield.processing import ProcessorRunner
-
-# --- mesofield.datakit (ingest + consumer) ---------------------------------
-# `datakit` lives inside mesofield now. The inline ingester below is
-# manifest-driven; `load_dataset` is the consumer-side loader (the role the
-# separate `databench` package used to fill -- no separate install needed).
-import mesofield.datakit  # noqa: F401
-from mesofield.datakit import load_dataset
-try:
-    from mesofield import __version__ as _DATAKIT_VERSION  # type: ignore[attr-defined]
-except Exception:
-    _DATAKIT_VERSION = "0.0.0+unknown"
 
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -331,10 +306,10 @@ def _find_producer(acq: AcquisitionManifest, data_type: str) -> ProducerEntry:
 
 
 # ---------------------------------------------------------------------------
-# Stage 3 — datakit (manifest-driven ingest)
+# Stage 3 — manifest-driven read
 # ---------------------------------------------------------------------------
 class IngestError(RuntimeError):
-    """Raised when the ingester refuses to process a manifest."""
+    """Raised when the reader refuses a manifest."""
 
 
 def _require_compatible_schema(version: str) -> None:
@@ -342,7 +317,7 @@ def _require_compatible_schema(version: str) -> None:
     theirs_major = version.split(".")[0]
     if ours_major != theirs_major:
         raise IngestError(
-            f"Incompatible schema_version {version!r}; ingester supports {ours_major}.x.y "
+            f"Incompatible schema_version {version!r}; reader supports {ours_major}.x.y "
             f"(current: {SCHEMA_VERSION})"
         )
 
@@ -356,12 +331,11 @@ def _load_producer_table(session_root: Path, producer: ProducerEntry) -> pd.Data
         return pd.read_csv(csv_path)
 
     if file_type == "ome.tiff":
-        # The frame data itself isn't merged into the dataset; the
-        # per-frame metadata sidecar is. Read from metadata_path.
+        # The frame data itself isn't read; the per-frame metadata sidecar is.
         if not producer.metadata_path:
             raise IngestError(
                 f"Camera producer {producer.device_id!r} has no metadata_path; "
-                f"can't ingest a TIFF without its frame metadata sidecar."
+                f"can't read a TIFF without its frame metadata sidecar."
             )
         sidecar_path = session_root / producer.metadata_path
         with open(sidecar_path, "r", encoding="utf-8") as fh:
@@ -374,51 +348,35 @@ def _load_producer_table(session_root: Path, producer: ProducerEntry) -> pd.Data
     )
 
 
-def ingest_with_datakit(
+def read_session(
     session_root: Path,
-) -> tuple[Path, Path, AcquisitionManifest, list[ProcessingManifest], DatasetManifest]:
-    """Read both manifests, merge declared outputs into a MultiIndex DataFrame."""
-    acq_path = session_root / "manifest.json"
-    acq = AcquisitionManifest.read(acq_path)
+) -> tuple[AcquisitionManifest, list[ProcessingManifest], dict[str, pd.DataFrame]]:
+    """Read both manifests and every file they declare, keyed by data_type."""
+    acq = AcquisitionManifest.read(session_root / "manifest.json")
     _require_compatible_schema(acq.schema_version)
     if not acq.acquisition_complete:
-        raise IngestError("Refusing to ingest: AcquisitionManifest reports acquisition_complete=false")
-    print(f"[datakit ] read AcquisitionManifest (schema {acq.schema_version}, "
+        raise IngestError("Refusing to read: AcquisitionManifest reports acquisition_complete=false")
+    print(f"[reader  ] read AcquisitionManifest (schema {acq.schema_version}, "
           f"{len(acq.producers)} producers)")
 
     processing_manifests: list[ProcessingManifest] = []
-    processed_dir = session_root / "processed"
-    if processed_dir.exists():
-        for path in sorted(processed_dir.glob("*.process.json")):
-            pm = ProcessingManifest.read(path)
-            _require_compatible_schema(pm.schema_version)
-            if pm.upstream_acquisition_hash and pm.upstream_acquisition_hash != acq.content_hash():
-                raise IngestError(
-                    f"ProcessingManifest {path.name} references a different upstream "
-                    f"acquisition hash; refuses to ingest mismatched provenance"
-                )
-            processing_manifests.append(pm)
-        print(f"[datakit ] read {len(processing_manifests)} ProcessingManifest(s)")
+    for path in sorted((session_root / "processed").glob("*.process.json")):
+        pm = ProcessingManifest.read(path)
+        _require_compatible_schema(pm.schema_version)
+        if pm.upstream_acquisition_hash and pm.upstream_acquisition_hash != acq.content_hash():
+            raise IngestError(
+                f"ProcessingManifest {path.name} references a different upstream "
+                f"acquisition hash; refuses to read mismatched provenance"
+            )
+        processing_manifests.append(pm)
+    print(f"[reader  ] read {len(processing_manifests)} ProcessingManifest(s)")
 
-    subject = acq.session.subject
-    session = acq.session.session
-    task = acq.session.task or "default"
-
-    # Anchor everyone to the camera's frame count (the canonical clock for this
-    # demo); shorter sources are padded with NaN, longer ones are truncated.
-    raw_frames: list[tuple[ProducerEntry, pd.DataFrame]] = []
-    n_rows = 0
+    tables: dict[str, pd.DataFrame] = {}
     for producer in acq.producers:
         df = _load_producer_table(session_root, producer)
         if df.empty:
             raise IngestError(f"Producer {producer.device_id!r} output is empty")
-        raw_frames.append((producer, df))
-        if producer.data_type == EXPECTED_CAMERA_SOURCE_TAG:
-            n_rows = len(df)
-    if n_rows == 0:
-        n_rows = max(len(df) for _, df in raw_frames)
-
-    processed_frames: list[tuple[ProducerEntry, pd.DataFrame, ProcessingManifest]] = []
+        tables[producer.data_type] = df
     for pm in processing_manifests:
         for output in pm.outputs:
             path = session_root / output.output_path
@@ -426,86 +384,8 @@ def ingest_with_datakit(
                 raise IngestError(
                     f"ProcessingManifest declared {output.output_path!r} but file is missing"
                 )
-            df = pd.read_csv(path)
-            processed_frames.append((output, df, pm))
-
-    columns: dict[tuple[str, str], list] = {}
-
-    def _add(source: str, df: pd.DataFrame) -> None:
-        for col in df.columns:
-            values = df[col].iloc[:n_rows].tolist()
-            if len(values) < n_rows:
-                values = values + [None] * (n_rows - len(values))
-            columns[(source, col)] = values
-
-    for producer, df in raw_frames:
-        _add(producer.data_type, df)
-    for output, df, _pm in processed_frames:
-        _add(output.data_type, df)
-
-    if not columns:
-        raise IngestError("No data ingested from any producer.")
-
-    table = pd.DataFrame(columns)
-    table.columns = pd.MultiIndex.from_tuples(table.columns, names=["Source", "Signal"])
-    table.index = pd.MultiIndex.from_tuples(
-        [(subject, session, task)] * len(table),
-        names=["Subject", "Session", "Task"],
-    )
-
-    out_dir = session_root / "processed"
-    out_dir.mkdir(exist_ok=True)
-    pkl_path = out_dir / "data.pkl"
-    table.to_pickle(pkl_path)
-
-    source_versions = [
-        SourceVersion(
-            tag=p.data_type,
-            version="0.1.0",
-            parser_class="test_pipeline.ingest_with_datakit",
-        )
-        for p in acq.producers
-    ]
-    for pm in processing_manifests:
-        for output in pm.outputs:
-            source_versions.append(
-                SourceVersion(
-                    tag=output.data_type,
-                    version=pm.tool_version,
-                    parser_class=f"{pm.tool_name}.declare_outputs",
-                )
-            )
-
-    ds_manifest = DatasetManifest(
-        datakit_version=str(_DATAKIT_VERSION),
-        built_at=datetime.now(timezone.utc),
-        upstream_acquisition_hash=acq.content_hash(),
-        data_file="data.pkl",
-        data_content_hash=hash_file(pkl_path),
-        time_basis=TimeBasis(
-            clock_source="derived",
-            description="Anchored on camera frame count; encoder truncated.",
-        ),
-        source_versions=source_versions,
-        columns=[(s, c) for (s, c) in table.columns.tolist()],
-    )
-    ds_manifest_path = out_dir / "manifest.json"
-    ds_manifest.write(ds_manifest_path)
-
-    print(f"[datakit ] wrote {pkl_path}")
-    print(f"[datakit ] wrote {ds_manifest_path}")
-    return pkl_path, ds_manifest_path, acq, processing_manifests, ds_manifest
-
-
-# ---------------------------------------------------------------------------
-# Stage 4 — consumer (mesofield.datakit.load_dataset)
-# ---------------------------------------------------------------------------
-def load_with_consumer(pkl_path: Path) -> pd.DataFrame:
-    table = load_dataset(pkl_path)
-    print(f"[consumer] loaded shape={table.shape} "
-          f"index_levels={list(table.index.names)} "
-          f"col_levels={list(table.columns.names)}")
-    return table
+            tables[output.data_type] = pd.read_csv(path)
+    return acq, processing_manifests, tables
 
 
 # ---------------------------------------------------------------------------
@@ -515,11 +395,8 @@ def run_checks(
     session_root: Path,
     acq: AcquisitionManifest,
     proc_manifests: list[ProcessingManifest],
-    ds: DatasetManifest,
-    pkl_path: Path,
-    ds_manifest_path: Path,
+    tables: dict[str, pd.DataFrame],
     proc_sidecar_path: Path,
-    table: pd.DataFrame,
     runtime: dict,
 ) -> CheckTracker:
     tracker = CheckTracker()
@@ -748,106 +625,90 @@ def run_checks(
     with tracker.step("manifest round-trips to equal object"):
         assert ProcessingManifest.read(proc_sidecar_path) == pm
 
-    # -- DatasetManifest (ingest -> consumer) -------------------------------
-    tracker.section("DatasetManifest")
+    # -- Manifest-driven raw read -------------------------------------------
+    tracker.section("Manifest-driven raw read")
 
-    with tracker.step("DatasetManifest.upstream_acquisition_hash == AcquisitionManifest.content_hash"):
-        assert ds.upstream_acquisition_hash == acq.content_hash()
+    wheel_df = tables.get(EXPECTED_WHEEL_SOURCE_TAG, pd.DataFrame())
+    camera_df = tables.get(EXPECTED_CAMERA_SOURCE_TAG, pd.DataFrame())
+    means_df = tables.get(EXPECTED_PROCESSOR_TAG, pd.DataFrame())
 
-    with tracker.step("DatasetManifest.data_content_hash matches recomputed hash"):
-        assert ds.data_content_hash == hash_file(pkl_path)
+    with tracker.step("every declared producer and processing output was read"):
+        declared = {p.data_type for p in acq.producers}
+        declared |= {o.data_type for m in proc_manifests for o in m.outputs}
+        assert set(tables) == declared, set(tables) ^ declared
 
-    with tracker.step("DatasetManifest round-trips to equal object"):
-        assert DatasetManifest.read(ds_manifest_path) == ds
+    with tracker.step(f"wheel CSV carries {sorted(EXPECTED_WHEEL_SIGNAL_COLS)}"):
+        assert EXPECTED_WHEEL_SIGNAL_COLS.issubset(wheel_df.columns), list(wheel_df.columns)
 
-    with tracker.step("source_versions cover raw + processed sources"):
-        tags = {sv.tag for sv in ds.source_versions}
-        assert EXPECTED_WHEEL_SOURCE_TAG in tags
-        assert EXPECTED_CAMERA_SOURCE_TAG in tags
-        assert EXPECTED_PROCESSOR_TAG in tags
+    with tracker.step(f"camera sidecar carries {sorted(EXPECTED_CAMERA_SIGNAL_COLS)}"):
+        assert EXPECTED_CAMERA_SIGNAL_COLS.issubset(camera_df.columns), list(camera_df.columns)
 
-    with tracker.step("DatasetManifest.columns matches the table's columns"):
-        declared = {tuple(c) for c in ds.columns}
-        actual = set(table.columns.tolist())
-        assert declared == actual, (declared ^ actual)
-
-    # -- Dataset shape ------------------------------------------------------
-    tracker.section("Dataset shape (consumer view)")
-
-    with tracker.step("index is MultiIndex [Subject, Session, Task]"):
-        assert isinstance(table.index, pd.MultiIndex)
-        assert list(table.index.names) == ["Subject", "Session", "Task"]
-
-    with tracker.step("index has one unique key matching the acquisition"):
-        unique = set(table.index.unique().tolist())
-        assert unique == {(EXP.subject, EXP.session, EXP.task)}, unique
-
-    with tracker.step("columns are MultiIndex [Source, Signal]"):
-        assert isinstance(table.columns, pd.MultiIndex)
-        assert list(table.columns.names) == ["Source", "Signal"]
-
-    with tracker.step(f"wheel source {EXPECTED_WHEEL_SOURCE_TAG!r} carries timestamp + payload"):
-        signals = {sig for src, sig in table.columns if src == EXPECTED_WHEEL_SOURCE_TAG}
-        assert EXPECTED_WHEEL_SIGNAL_COLS.issubset(signals), signals
-
-    with tracker.step(f"camera source {EXPECTED_CAMERA_SOURCE_TAG!r} carries frame metadata"):
-        signals = {sig for src, sig in table.columns if src == EXPECTED_CAMERA_SOURCE_TAG}
-        assert EXPECTED_CAMERA_SIGNAL_COLS.issubset(signals), signals
-
-    with tracker.step(f"processed source {EXPECTED_PROCESSOR_TAG!r} carries {EXPECTED_PROCESSOR_REGIONS} region columns"):
-        signals = {sig for src, sig in table.columns if src == EXPECTED_PROCESSOR_TAG}
+    with tracker.step(f"processed CSV carries {EXPECTED_PROCESSOR_REGIONS} region columns"):
         expected = {f"region_{i}" for i in range(EXPECTED_PROCESSOR_REGIONS)}
-        assert expected.issubset(signals), signals
+        assert expected.issubset(means_df.columns), list(means_df.columns)
 
-    with tracker.step("row count == camera frame count == processor output rows"):
+    with tracker.step("wheel CSV rows == wheel dataqueue rows (one record() feeds both)"):
+        dq_wheel = int((dq["device_id"].astype(str) == wheel_p.device_id).sum())
+        assert len(wheel_df) == dq_wheel, (len(wheel_df), dq_wheel)
+
+    # -- Raw-file shape -----------------------------------------------------
+    tracker.section("Raw-file shape")
+
+    with tracker.step("session identity matches the BIDS directory"):
+        assert session_root.name == f"ses-{acq.session.session}", session_root
+        assert session_root.parent.name == f"sub-{acq.session.subject}", session_root
+
+    with tracker.step("sidecar frames == TIFF pages == processor output rows"):
         import tifffile
         n_frames = tifffile.imread(session_root / camera_p.output_path).shape[0]
-        means_rows = len(pd.read_csv(session_root / pm.outputs[0].output_path))
-        assert len(table) == n_frames == means_rows
+        assert len(camera_df) == n_frames == len(means_df), (len(camera_df), n_frames, len(means_df))
 
-    with tracker.step("camera columns have no NaN (anchored to camera length)"):
-        cam_cols = [c for c in table.columns if c[0] == EXPECTED_CAMERA_SOURCE_TAG]
-        nan_count = int(table[cam_cols].isna().sum().sum())
-        assert nan_count == 0, f"{nan_count} NaN in camera columns"
+    with tracker.step("camera sidecar has a TimeReceivedByCore for every frame"):
+        assert camera_df["TimeReceivedByCore"].notna().all()
+
+    with tracker.step("regional means differ across quadrants (structured signal)"):
+        regions = [f"region_{i}" for i in range(EXPECTED_PROCESSOR_REGIONS)]
+        per_region = means_df[regions].to_numpy().mean(axis=0)
+        # baselines (1000, 2000, 3000, 4000) per quadrant; means should differ by > 500.
+        assert per_region[1] - per_region[0] > 500
+        assert per_region[3] - per_region[2] > 500
 
     # -- Time basis sanity --------------------------------------------------
     tracker.section("Time basis sanity")
 
-    with tracker.step("wheel timestamps (first n_frames) monotonically non-decreasing"):
-        ts = table[(EXPECTED_WHEEL_SOURCE_TAG, "timestamp")].astype(float).to_numpy()
-        ts = ts[~np.isnan(ts)]
+    lo = acq.started_at.timestamp()
+    hi = acq.ended_at.timestamp() + 1.0
+
+    with tracker.step("wheel timestamps monotonically non-decreasing"):
+        ts = wheel_df["timestamp"].astype(float).to_numpy()
         assert (ts[1:] >= ts[:-1]).all()
 
     with tracker.step("wheel timestamps inside [started_at, ended_at + 1s]"):
-        ts = table[(EXPECTED_WHEEL_SOURCE_TAG, "timestamp")].astype(float).to_numpy()
-        ts = ts[~np.isnan(ts)]
-        lo = acq.started_at.timestamp()
-        hi = acq.ended_at.timestamp() + 1.0
+        ts = wheel_df["timestamp"].astype(float).to_numpy()
         assert (ts >= lo).all() and (ts <= hi).all()
 
     with tracker.step("camera frame_index is sequential 0..N-1"):
-        idx = table[(EXPECTED_CAMERA_SOURCE_TAG, "frame_index")].astype(int).to_numpy()
+        idx = camera_df["frame_index"].astype(int).to_numpy()
         assert (idx == np.arange(len(idx))).all()
 
-    with tracker.step("regional means differ across quadrants (structured signal)"):
-        means = table[
-            [(EXPECTED_PROCESSOR_TAG, f"region_{i}") for i in range(EXPECTED_PROCESSOR_REGIONS)]
-        ].to_numpy()
-        # baselines (1000, 2000, 3000, 4000) per quadrant; means should differ by > 500.
-        per_region = means.mean(axis=0)
-        assert per_region[1] - per_region[0] > 500
-        assert per_region[3] - per_region[2] > 500
+    with tracker.step("camera TimeReceivedByCore inside [started_at, ended_at + 1s]"):
+        received = pd.to_datetime(camera_df["TimeReceivedByCore"], utc=True)
+        ts = np.array([t.timestamp() for t in received])
+        assert (ts >= lo).all() and (ts <= hi).all()
 
     # -- Negative tests -----------------------------------------------------
     tracker.section("Negative tests (each must raise)")
 
-    with tracker.step("tampered pickle bytes -> recomputed hash differs"):
-        original = pkl_path.read_bytes()
+    with tracker.step("tampered wheel CSV bytes -> recomputed hash differs"):
+        csv_path = session_root / wheel_p.output_path
+        tampered = csv_path.parent / (csv_path.name + ".tampered")
+        shutil.copyfile(csv_path, tampered)
         try:
-            pkl_path.write_bytes(original + b"\x00")
-            assert hash_file(pkl_path) != ds.data_content_hash
+            with open(tampered, "ab") as fh:
+                fh.write(b"\x00")
+            assert hash_file(tampered) != hash_file(csv_path)
         finally:
-            pkl_path.write_bytes(original)
+            tampered.unlink(missing_ok=True)
 
     with tracker.step("tampered TIFF bytes -> recomputed hash differs from processing input hash"):
         # Tamper a *copy* rather than the original: the OME-TIFF can still be
@@ -864,9 +725,9 @@ def run_checks(
         finally:
             tampered.unlink(missing_ok=True)
 
-    with tracker.step("mutated AcquisitionManifest -> hash no longer matches upstream"):
+    with tracker.step("mutated AcquisitionManifest -> hash no longer matches processing upstream"):
         mutated = acq.model_copy(update={"notes": "tampered"})
-        assert mutated.content_hash() != ds.upstream_acquisition_hash
+        assert mutated.content_hash() != pm.upstream_acquisition_hash
 
     with tracker.step("AcquisitionManifest with unknown field -> ValidationError"):
         forged = json.loads(acq_path.read_text())
@@ -888,7 +749,7 @@ def run_checks(
         except IngestError:
             pass
         else:
-            raise AssertionError("ingester accepted a future major schema_version")
+            raise AssertionError("reader accepted a future major schema_version")
         finally:
             forged_path.unlink(missing_ok=True)
 
@@ -902,7 +763,7 @@ def run_checks(
         except IngestError:
             pass
         else:
-            raise AssertionError("ingester accepted an incomplete acquisition")
+            raise AssertionError("reader accepted an incomplete acquisition")
         finally:
             forged_path.unlink(missing_ok=True)
 
@@ -916,38 +777,34 @@ def run_checks(
         except IngestError:
             pass
         else:
-            raise AssertionError("ingester accepted a missing producer file")
+            raise AssertionError("reader accepted a missing producer file")
         finally:
             forged_path.unlink(missing_ok=True)
 
-    with tracker.step("ProcessingManifest with bad upstream_acquisition_hash -> ingester refuses"):
+    with tracker.step("ProcessingManifest with bad upstream_acquisition_hash -> reader refuses"):
         forged_pm = pm.model_copy(update={"upstream_acquisition_hash": "0" * 64})
         forged_path = (session_root / "processed" / "mock_regional_means.forged.process.json")
         forged_path.write_text(forged_pm.to_json())
-        # Move the real sidecar out of the way so the ingester sees the forged one.
+        # Move the real sidecar out of the way so the reader sees the forged one.
         real_dest = proc_sidecar_path.with_suffix(".bak")
         proc_sidecar_path.rename(real_dest)
         try:
-            ingest_with_datakit(session_root)
+            read_session(session_root)
         except IngestError:
             pass
         else:
-            raise AssertionError("ingester accepted a forged processing-upstream hash")
+            raise AssertionError("reader accepted a forged processing-upstream hash")
         finally:
             forged_path.unlink(missing_ok=True)
             real_dest.rename(proc_sidecar_path)
 
-    with tracker.step("load_dataset rejects unsupported file extension"):
-        bogus = session_root / "data.xyz"
-        bogus.write_text("not a dataset")
+    with tracker.step("unknown producer file_type -> IngestError"):
         try:
-            load_dataset(bogus)
-        except ValueError:
+            _load_producer_table(session_root, wheel_p.model_copy(update={"file_type": "raw"}))
+        except IngestError:
             pass
         else:
-            raise AssertionError("load_dataset accepted .xyz")
-        finally:
-            bogus.unlink(missing_ok=True)
+            raise AssertionError("reader accepted an unknown file_type")
 
     return tracker
 
@@ -971,7 +828,7 @@ def _ingest_forged_manifest(session_root: Path, manifest_path: Path) -> None:
 @pytest.mark.integration
 @pytest.mark.slow
 def test_pipeline_end_to_end(tmp_path):
-    """Acquire -> process -> ingest -> consume on the demo rig; all checks pass.
+    """Acquire -> process -> read on the demo rig; all checks pass.
 
     The same flow as :func:`main` but rooted in pytest's ``tmp_path`` and
     asserting the CheckTracker recorded zero failures -- so a single bad check
@@ -980,12 +837,10 @@ def test_pipeline_end_to_end(tmp_path):
     session_root, runtime = run_mesofield(tmp_path / "experiment")
     acq = AcquisitionManifest.read(session_root / "manifest.json")
     proc_sidecar_path, _ = run_processor(session_root, acq)
-    pkl_path, ds_manifest_path, acq, proc_manifests, ds = ingest_with_datakit(session_root)
-    table = load_with_consumer(pkl_path)
+    acq, proc_manifests, tables = read_session(session_root)
 
     tracker = run_checks(
-        session_root, acq, proc_manifests, ds, pkl_path, ds_manifest_path,
-        proc_sidecar_path, table, runtime,
+        session_root, acq, proc_manifests, tables, proc_sidecar_path, runtime,
     )
     assert not tracker.failed, "pipeline checks failed:\n" + "\n".join(
         f"  - {label}\n{tb}" for label, tb in tracker.failed
@@ -1000,15 +855,13 @@ def main() -> int:
         session_root, runtime = run_mesofield(tmp / "experiment")
         acq = AcquisitionManifest.read(session_root / "manifest.json")
         proc_sidecar_path, _ = run_processor(session_root, acq)
-        pkl_path, ds_manifest_path, acq, proc_manifests, ds = ingest_with_datakit(session_root)
-        table = load_with_consumer(pkl_path)
+        acq, proc_manifests, tables = read_session(session_root)
 
-        print("\n--- first 3 rows ---")
-        print(table.head(3))
+        print("\n--- camera sidecar, first 3 rows ---")
+        print(tables[EXPECTED_CAMERA_SOURCE_TAG].head(3))
 
         tracker = run_checks(
-            session_root, acq, proc_manifests, ds, pkl_path, ds_manifest_path,
-            proc_sidecar_path, table, runtime,
+            session_root, acq, proc_manifests, tables, proc_sidecar_path, runtime,
         )
         rc = tracker.summary()
         print(f"\nArtifacts kept at: {tmp}")

@@ -6,7 +6,7 @@ the top level, plus four command groups:
 \b
     mesofield launch | init | playback | viewer   acquisition workflow
     mesofield rig ...        manage canonical hardware.yaml rigs
-    mesofield datakit ...    build / explore / profile / inspect datasets
+    mesofield nwb ...        check sessions and build NWB files
     mesofield process ...    batch-process & convert recorded data
     mesofield tools ...      setup, export, and diagnostic utilities
 
@@ -24,7 +24,8 @@ os.environ.setdefault("PYDEVD_DISABLE_FILE_VALIDATION", "1")
 
 from ._richhelp import RichGroup
 from .acquire import init, launch, playback, viewer
-from .datakit import datakit
+from .data import describe, synth
+from .nwb import nwb
 from .process import process
 from .rig import rig
 from .tools import tools
@@ -35,9 +36,9 @@ def cli():
     """Mesofield Command Line Interface."""
 
 
-# Set the free-standing acquisition commands (launch/init/playback/viewer)
+# Set the free-standing commands (launch/init/playback/viewer/synth/describe)
 # apart from the command groups in the help tree.
-cli.loose_command_heading = "acquisition workflow"
+cli.loose_command_heading = "acquisition and data"
 
 
 # --- Top-level acquisition commands ---
@@ -45,10 +46,12 @@ cli.add_command(launch)
 cli.add_command(init)
 cli.add_command(playback)
 cli.add_command(viewer)
+cli.add_command(synth)
+cli.add_command(describe)
 
 # --- Command groups ---
 cli.add_command(rig)
-cli.add_command(datakit)
+cli.add_command(nwb)
 cli.add_command(process)
 cli.add_command(tools)
 

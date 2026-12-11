@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import queue
+import threading
 import time
 from contextlib import suppress
 from typing import Optional, Callable, Any, ClassVar, Dict
@@ -23,7 +25,7 @@ from mesofield.data.codecs import (
     default_cv_backend,
     default_cap_fourcc,
 )
-from mesofield import DeviceRegistry
+from mesofield import DeviceRegistry, clock
 
 
 def load_camera_device(
@@ -82,9 +84,16 @@ class MMCamera(BaseCamera, DataProducer, HardwareDevice):
     """
 
     sampling_rate: float = 30.0  # Default sampling rate in Hz
+    # TimeReceivedByCore: naive local wall time at which MMCore received the image.
+    clock_source: ClassVar[str] = "micromanager_core"
     file_type: ClassVar[str] = "ome.tiff"
     bids_type: ClassVar[Optional[str]] = "func"
     writer: OMEWriter | CV2Writer
+
+    @property
+    def exposure_s(self) -> Optional[float]:
+        """Current exposure in seconds, as Micro-Manager reports it."""
+        return self.core.getExposure() / 1e3 if self.core is not None else None
 
     def __init__(self, cfg: dict):
         # BaseCamera surface (signals, identity, viewer cosmetics, output
@@ -572,6 +581,11 @@ class OpenCVCamera(BaseCamera, QThread):
     file_type: ClassVar[str] = "mp4"
     bids_type: ClassVar[Optional[str]] = "beh"
     data_type: ClassVar[str] = "video"
+    # Frame device_ts is clock.unix_now() when cap.retrieve() returns: under DSHOW grab()
+    # returns at once and retrieve() waits for the next frame, keeping only the latest.
+    clock_source: ClassVar[str] = "wall_unix_s"
+    # Frames buffered for the encoder thread; capture blocks only once it is this far behind.
+    write_queue_frames: ClassVar[int] = 64
 
     def __init__(self, cfg: Dict[str, Any]):
         QThread.__init__(self)
@@ -616,9 +630,14 @@ class OpenCVCamera(BaseCamera, QThread):
         # Capture loop state.
         self._capture: Optional[Any] = None  # cv2.VideoCapture
         self._frame_index: int = 0
-        self._frame_timestamps: list[tuple[int, float]] = []  # (idx, perf_counter)
+        self._frame_timestamps: list[tuple[int, float, float]] = []  # (idx, unix_s, backend_ms)
+        # Median retrieve() time for a frame already waiting: how late a stamp lands after arrival.
+        self.retrieve_latency_s: Optional[float] = None
+        # Deepest backlog between capture and the encoder thread in the last recording.
+        self.write_backlog_max: int = 0
         self._stop = False
-        # Expected recording length in frames (0 = unknown); set by set_writer.
+        # Recording length in seconds (0 = unknown) and in frames at the nominal rate; set by set_writer.
+        self._duration_s: float = 0.0
         self._expected_frames: int = 0
 
         self.initialize()
@@ -672,15 +691,24 @@ class OpenCVCamera(BaseCamera, QThread):
         cap_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         if cap_fps > 0 and not self.cfg.get("fps") and "fps" not in self.properties:
             self.sampling_rate = cap_fps
-        # Warm up: some cameras need a few attempts before the first frame.
-        got_frame = False
+        # Warm up: some cameras need a few attempts before the first frame. Also time
+        # retrieve() on frames already waiting, which excludes the wait for a new frame.
+        retrieve: list[float] = []
         for _ in range(30):
-            ok, frame = cap.read()
-            if ok and frame is not None:
-                got_frame = True
+            if len(retrieve) == 5:
                 break
-            time.sleep(0.05)
+            if not cap.grab():
+                time.sleep(0.05)
+                continue
+            time.sleep(2 / self.sampling_rate)
+            start = time.perf_counter()
+            ok, frame = cap.retrieve()
+            if ok and frame is not None:
+                retrieve.append(time.perf_counter() - start)
         cap.release()
+        got_frame = bool(retrieve)
+        if got_frame:
+            self.retrieve_latency_s = float(np.median(retrieve))
         if not got_frame:
             self.logger.error(
                 f"OpenCV camera index={self.device_index} opened "
@@ -740,9 +768,10 @@ class OpenCVCamera(BaseCamera, QThread):
         # (indeterminate) when the experiment duration is unavailable.
         duration = getattr(self.config, "sequence_duration", None)
         try:
-            self._expected_frames = int(self.sampling_rate * float(duration))
+            self._duration_s = float(duration)
         except (TypeError, ValueError):
-            self._expected_frames = 0
+            self._duration_s = 0.0
+        self._expected_frames = int(self.sampling_rate * self._duration_s)
         self.logger.debug(f"Writer set to {self.output_path}")
 
     def start(self) -> bool:
@@ -840,8 +869,14 @@ class OpenCVCamera(BaseCamera, QThread):
         """Return the most recent frame index/timestamp pair, or ``None``."""
         if not self._frame_timestamps:
             return None
-        idx, ts = self._frame_timestamps[-1]
+        idx, ts, _backend_ms = self._frame_timestamps[-1]
         return {"frame_index": idx, "device_ts": ts}
+
+    def timing_metadata(self) -> Dict[str, Any]:
+        meta = super().timing_metadata()
+        meta["retrieve_latency_s"] = self.retrieve_latency_s
+        meta["write_backlog_max_frames"] = self.write_backlog_max
+        return meta
 
     def save_data(self, path: Optional[str] = None) -> None:
         """No-op: the MP4 and its ``_frame_metadata.json`` sidecar are written
@@ -856,11 +891,24 @@ class OpenCVCamera(BaseCamera, QThread):
             "started": self._started.isoformat() if self._started else None,
             "stopped": self._stopped.isoformat() if self._stopped else None,
             "frames": [
-                {"index": i, "device_ts": ts} for i, ts in self._frame_timestamps
+                {"index": i, "device_ts": ts, "backend_ms": ms}
+                for i, ts, ms in self._frame_timestamps
             ],
         }
 
     # ----- Internal --------------------------------------------------------
+    def _encode(self, writer: Any, frames: "queue.Queue") -> None:
+        """Encoder thread: write queued frames until the ``None`` sentinel."""
+        import cv2
+
+        while (frame := frames.get()) is not None:
+            if not self.is_color and frame.ndim == 3:
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            try:
+                writer.add_frame(frame)
+            except Exception as exc:  # pragma: no cover - codec failure
+                self.logger.error(f"CV2Writer.add_frame failed: {exc}")
+
     def run(self) -> None:  # QThread entry point
         import cv2
 
@@ -893,25 +941,32 @@ class OpenCVCamera(BaseCamera, QThread):
                 # rather than spinning forever on a primary that never writes.
                 self.signals.finished.emit()
                 return
-        # Any recording OpenCV camera with a known length self-terminates after
-        # its expected frame count, so a camera never depends solely on the
-        # primary -> _cleanup_procedure -> stop_all chain to stop (which would
-        # strand its capture thread + open writer if cleanup misfires). Only the
-        # *primary* emits `signals.finished` on natural stop (see the finally
-        # block) to drive Procedure cleanup; non-primary cameras just stop
-        # writing and release their own writer.
-        stop_at_expected = writer is not None and self._expected_frames > 0
-        period = 1.0 / self.sampling_rate if self.sampling_rate > 0 else 0.0
-        next_t = time.perf_counter()
+        # A recording camera stops itself once the session duration has elapsed
+        # since its first frame, so it never depends solely on the primary ->
+        # _cleanup_procedure -> stop_all chain to stop (which would strand its
+        # capture thread + open writer if cleanup misfires). Only the *primary*
+        # emits `signals.finished` on natural stop (see the finally block) to
+        # drive Procedure cleanup; non-primary cameras just stop writing and
+        # release their own writer. Nothing paces the loop: retrieve() waits for
+        # each frame, and a camera running faster than a paced loop loses frames
+        # without a trace.
+        stop_after_s = self._duration_s if writer is not None else 0.0
+        first_ts: Optional[float] = None
+        # Encoding runs on its own thread so a slow frame never delays the next retrieve().
+        frames: queue.Queue = queue.Queue(maxsize=self.write_queue_frames)
+        encoder = threading.Thread(target=self._encode, args=(writer, frames), daemon=True)
+        if writer is not None:
+            self.write_backlog_max = 0
+            encoder.start()
         # Watchdog: a wrong backend / capture format makes read() fail forever
         # while isOpened() stays True. Warn once instead of spinning silently.
         consecutive_failures = 0
         warned_no_frames = False
         try:
             while not self.isInterruptionRequested() and not self._stop:
-                if stop_at_expected and self._frame_index >= self._expected_frames:
-                    break
-                ok, frame = cap.read()
+                grabbed = cap.grab()
+                ok, frame = cap.retrieve() if grabbed else (False, None)
+                ts = clock.unix_now()
                 if not ok or frame is None:
                     consecutive_failures += 1
                     if consecutive_failures >= 100 and not warned_no_frames:
@@ -926,31 +981,23 @@ class OpenCVCamera(BaseCamera, QThread):
                     self.msleep(1)
                     continue
                 consecutive_failures = 0
+                first_ts = ts if first_ts is None else first_ts
+                if stop_after_s and ts - first_ts >= stop_after_s:
+                    break
 
-                ts = time.perf_counter()
                 idx = self._frame_index
                 self._frame_index += 1
-                self._frame_timestamps.append((idx, ts))
+                self._frame_timestamps.append((idx, ts, cap.get(cv2.CAP_PROP_POS_MSEC)))
 
-                # Write to disk via the shared CV2Writer
+                # The capture buffer is recycled in place by the next retrieve, so the
+                # encoder and the GUI previews (which hold a frame until their next
+                # timer tick) share one private copy.
+                frame = frame.copy()
                 if writer is not None:
-                    if not self.is_color and frame.ndim == 3:
-                        frame_to_write = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    else:
-                        frame_to_write = frame
-                    try:
-                        writer.add_frame(frame_to_write)
-                    except Exception as exc:  # pragma: no cover - codec failure
-                        self.logger.error(f"CV2Writer.add_frame failed: {exc}")
-
-                # GUI live-preview signals (Qt-native, decoupled from queue).
-                # These cross into the GUI thread, where ImagePreview holds the
-                # array until its next timer tick. `cap.read()` recycles its
-                # internal buffer in place on the following grab, so the held
-                # reference must be a private copy or the display tears.
-                display_frame = frame.copy()
-                self.frame_ready.emit(display_frame)
-                self.image_ready.emit(display_frame)
+                    self.write_backlog_max = max(self.write_backlog_max, frames.qsize())
+                    frames.put(frame)
+                self.frame_ready.emit(frame)
+                self.image_ready.emit(frame)
                 # Recording progress (only meaningful while a writer is attached)
                 if writer is not None:
                     self.progress.emit(idx + 1, self._expected_frames)
@@ -961,17 +1008,8 @@ class OpenCVCamera(BaseCamera, QThread):
                     self.signals.frame.emit(frame, idx, ts)
                 except Exception:
                     pass
-
-                # Frame pacing — only sleep if we have headroom
-                if period:
-                    next_t += period
-                    delay = next_t - time.perf_counter()
-                    if delay > 0:
-                        self.msleep(int(delay * 1000))
-                    else:
-                        next_t = time.perf_counter()
         finally:
-            # The loop exited on its own (reached the expected frame count)
+            # The loop exited on its own (the session duration elapsed)
             # rather than via stop()/abort, which set `_stop` / requested
             # interruption.
             natural_stop = not self._stop and not self.isInterruptionRequested()
@@ -981,6 +1019,8 @@ class OpenCVCamera(BaseCamera, QThread):
                 pass
             self._capture = None
             if writer is not None:
+                frames.put(None)
+                encoder.join()
                 try:
                     writer.finish(extra_metadata=self._frame_metadata())
                 except Exception as exc:

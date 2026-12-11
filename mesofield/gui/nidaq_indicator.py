@@ -2,9 +2,8 @@
 
 - an indicator **light** that goes green once the start-trigger pulse has been
   sent (the device's ``started`` signal), and
-- a running **count** of the TTL rising edges received back from the triggered
-  system (one per ``signals.data`` emission), so the operator can confirm the
-  external system is actually pulsing.
+- a running **count** of the TTL rising edges on the counter (the cumulative
+  count each poll reports), so the operator can confirm the camera is pulsing.
 
 The device stays pure-Python (psygnal); ``signals.data`` fires from the
 device's polling thread, so a small :class:`QObject` bridge re-emits through
@@ -24,7 +23,7 @@ class _NidaqBridge(QObject):
     """Marshal the device's psygnal emissions onto the GUI thread."""
 
     triggerSent = pyqtSignal()
-    pulse = pyqtSignal()
+    pulse = pyqtSignal(int)
     stopped = pyqtSignal()
 
     _SLOTS = ("started", "data", "finished")
@@ -49,8 +48,8 @@ class _NidaqBridge(QObject):
     def _on_started(self, *_a) -> None:
         self.triggerSent.emit()
 
-    def _on_data(self, *_a) -> None:
-        self.pulse.emit()
+    def _on_data(self, payload, *_a) -> None:
+        self.pulse.emit(int(payload["count"]))
 
     def _on_finished(self, *_a) -> None:
         self.stopped.emit()
@@ -116,7 +115,7 @@ class NidaqIndicator(QWidget):
         self._count_label.setStyleSheet(
             f"color: {theme.ACCENT}; font-family: {theme.MONO_FONT}; font-weight: bold;"
         )
-        self._count_label.setToolTip("TTL rising edges counted since start")
+        self._count_label.setToolTip("TTL rising edges counted since the run was armed")
         row.addWidget(self._count_label)
         outer.addLayout(row)
 
@@ -148,8 +147,10 @@ class NidaqIndicator(QWidget):
         self._set_light(theme.ACCENT)
         self._status_label.setText("Trigger sent — counting TTL edges")
 
-    def _on_pulse(self) -> None:
-        self._count += 1
+    def _on_pulse(self, count: int) -> None:
+        if count == self._count:
+            return
+        self._count = count
         self._count_label.setText(str(self._count))
         # Flash bright phosphor briefly to register the edge visually.
         self._set_light(theme.ACCENT_HI)

@@ -390,8 +390,15 @@ class HardwareManager():
                     self.logger.error(f"Error arming {name}: {exc}")
 
     def start_all(self) -> None:
-        """Call ``start()`` on every device."""
-        for name, device in self.devices.items():
+        """Call ``start()`` on every device, lowest ``start_order`` first.
+
+        Cameras (0) start before serial devices (10) and the NI-DAQ trigger
+        (100); ties keep YAML order.
+        """
+        ordered = sorted(
+            self.devices.items(), key=lambda item: getattr(item[1], "start_order", 50)
+        )
+        for name, device in ordered:
             try:
                 device.start()
             except Exception as exc:

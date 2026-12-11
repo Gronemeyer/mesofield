@@ -1,16 +1,17 @@
+# mesofield and the rest of the suite on one major (1.x), in one environment:
+#   conda env create -f mesofield.yml
+# datakit and mesomap install from their git tags: the PyPI name "datakit" belongs to another
+# project, and mesomap is private (pip needs GitHub access to it).
 name: mesofield
 channels:
-  - defaults
+  - conda-forge
 dependencies:
-  - python=3.11
-  - numpy
+  - python=3.12
+  - pip
   - jupyter
-  - ipykernel
-  - pytest
   - pytables
-pip:
-  - pymmcore-plus
-  - pymmcore-widgets
-  - pysignal
-  - qtconsole
-
+  - pip:
+      - "mesokit-schema>=1.2,<2"
+      - "mesomap @ git+https://github.com/Gronemeyer/mesomap@v1.0.0"
+      - "datakit @ git+https://github.com/sipelab/datakit@v1.0.0"
+      - -e .[test]

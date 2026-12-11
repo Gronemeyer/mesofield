@@ -1,0 +1,204 @@
+{
+  "clock": {
+    "source": "mouseportal.clock.FixedClock (simulated)",
+    "unix_anchor": 1789336774.88044,
+    "clock_anchor": 0.0,
+    "anchor_residual": 0.0,
+    "formula": "unix = unix_anchor + (clock - clock_anchor)"
+  },
+  "experiment": {
+    "random_seed": 20260913,
+    "total_trials": 2,
+    "blocks": [
+      {
+        "name": "A",
+        "order": "fixed",
+        "sequence": [
+          "normal",
+          "gain_2x"
+        ]
+      }
+    ]
+  },
+  "display": {
+    "sync_video": null,
+    "explicit_flip": null,
+    "dropped_frame_threshold": 1.5,
+    "reported_refresh_hz": 60.0,
+    "window_size": null,
+    "measured_refresh_interval": "n/a",
+    "n_frames": 362,
+    "n_dropped": 0
+  },
+  "sync_patch": {
+    "enabled": false
+  },
+  "software": {
+    "panda3d": null,
+    "mouseportal": "simulated"
+  },
+  "columns": {
+    "samples": {
+      "frame": [
+        "",
+        "Panda3D global frame count; the join key across all streams"
+      ],
+      "timestamp": [
+        "s",
+        "Unix epoch of the start of this frame (globalClock frame time)"
+      ],
+      "flip_timestamp": [
+        "s",
+        "Unix epoch immediately after the buffer swap returned"
+      ],
+      "flip_wait": [
+        "s",
+        "Time blocked inside flipFrame(); near zero means the vblank was missed"
+      ],
+      "frame_dt": [
+        "s",
+        "Interval between the previous two frame ticks"
+      ],
+      "dropped": [
+        "",
+        "1 when the flip interval exceeded the dropped-frame threshold"
+      ],
+      "sync_level": [
+        "",
+        "Luminance commanded for the photodiode patch on this frame"
+      ],
+      "state": [
+        "",
+        "Experiment state machine state"
+      ],
+      "block": [
+        "",
+        "Block index, 1-based; 0 before the session starts"
+      ],
+      "trial": [
+        "",
+        "Trial index within the block, 1-based; 0 before the session starts"
+      ],
+      "condition": [
+        "",
+        "Active trial condition label"
+      ],
+      "position": [
+        "corridor units",
+        "Camera position along the corridor"
+      ],
+      "velocity": [
+        "corridor units/s",
+        "Raw input velocity before the transform"
+      ],
+      "effective_velocity": [
+        "corridor units/s",
+        "Velocity after the trial's transform"
+      ],
+      "treadmill_device_us": [
+        "us",
+        "Treadmill device clock of the most recent sample"
+      ],
+      "treadmill_age": [
+        "s",
+        "Age of that device sample at this frame's start"
+      ]
+    },
+    "events": {
+      "timestamp": [
+        "s",
+        "Unix epoch of the frame in which the event was recorded"
+      ],
+      "flip_timestamp": [
+        "s",
+        "Presentation time of that frame; n/a when the event had no visual consequence"
+      ],
+      "frame": [
+        "",
+        "Panda3D global frame count"
+      ],
+      "block": [
+        "",
+        "Block index, 1-based"
+      ],
+      "trial": [
+        "",
+        "Trial index within the block, 1-based"
+      ],
+      "event": [
+        "",
+        "Event token"
+      ],
+      "condition": [
+        "",
+        "Active trial condition label"
+      ],
+      "value": [
+        "",
+        "Scalar payload; meaning depends on the event token"
+      ]
+    },
+    "trials": {
+      "block": [
+        "",
+        "Block index, 1-based"
+      ],
+      "block_name": [
+        "",
+        "Block name from the config; n/a when the block is unnamed"
+      ],
+      "trial": [
+        "",
+        "Trial index within the block, 1-based"
+      ],
+      "condition": [
+        "",
+        "Trial condition label"
+      ],
+      "transform": [
+        "",
+        "Velocity transform type"
+      ],
+      "transform_params": [
+        "",
+        "JSON object of transform parameters"
+      ],
+      "start_timestamp": [
+        "s",
+        "Unix epoch at TRIAL_START"
+      ],
+      "end_timestamp": [
+        "s",
+        "Unix epoch at TRIAL_END"
+      ],
+      "duration": [
+        "s",
+        "end_timestamp - start_timestamp"
+      ],
+      "distance": [
+        "corridor units",
+        "Distance travelled during the trial"
+      ],
+      "end_rule": [
+        "",
+        "Resolved trial-end rule: distance, duration, or manual"
+      ],
+      "n_frames": [
+        "",
+        "Frames rendered during the trial"
+      ],
+      "n_dropped": [
+        "",
+        "Frames flagged dropped during the trial"
+      ],
+      "mean_velocity": [
+        "corridor units/s",
+        "Mean raw input velocity over the trial"
+      ],
+      "mean_effective_velocity": [
+        "corridor units/s",
+        "Mean post-transform velocity over the trial"
+      ]
+    }
+  }
+}
